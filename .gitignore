@@ -43,3 +43,7 @@ BlacksBlackBox.png
 
 # Historical one-off excludes
 app/release/
+
+# 本地提交信息临时文件
+commitmsg.txt
+msg*.txt
