@@ -141,6 +141,11 @@ tasks.register("verifyReleaseSigning") {
             throw new GradleException(
                     "正式版缺少 release-signing.properties 和固定发布密钥；禁止使用调试证书发布。")
         }
+        if (!releaseCertSha256) {
+            throw new GradleException(
+                    "未能从 release keystore 读取证书摘要，无法生成运行时签名白名单；"
+                            + "请检查 keyAlias 是否正确。")
+        }
     }
 }
 
