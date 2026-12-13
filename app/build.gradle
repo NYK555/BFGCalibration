@@ -52,7 +52,8 @@ if (releaseSigningReady) {
     }
     def cert = ksStore.getCertificate(releaseSigningProperties.getProperty("keyAlias"))
     if (cert == null) {
-        throw new GradleException("keystore 中找不到 keyAlias: ${releaseSigningProperties.getProperty("keyAlias")}")
+        throw new GradleException('keystore 中找不到 keyAlias: '
+                + releaseSigningProperties.getProperty("keyAlias"))
     }
     releaseCertSha256 = java.security.MessageDigest.getInstance("SHA-256")
             .digest(cert.getEncoded()).encodeHex().toString()
