@@ -3,7 +3,7 @@ import XCTest
 
 final class Encryption2Tests: XCTestCase {
     func testDeriveKeyDeterministic() {
-        let a = Array("NB1234567890AB".utf8)
+        let a = Array("JB1234567890AB".utf8)
         let k1 = Encryption2.deriveKey(a, Encryption2.dataBasic)
         let k2 = Encryption2.deriveKey(a, Encryption2.dataBasic)
         XCTAssertEqual(k1, k2)
@@ -11,14 +11,14 @@ final class Encryption2Tests: XCTestCase {
     }
 
     func testDeriveKeyDifferentInputs() {
-        let a = Array("NB1234567890AB".utf8)
+        let a = Array("JB1234567890AB".utf8)
         let b = Array("DIFFERENTNAME".utf8)
         XCTAssertNotEqual(Encryption2.deriveKey(a, Encryption2.dataBasic),
                           Encryption2.deriveKey(b, Encryption2.dataBasic))
     }
 
     func testPreCommRoundTrip() throws {
-        let enc = Encryption2(bluetoothName: "NB1234567890AB")
+        let enc = Encryption2(bluetoothName: "JB1234567890AB")
         let plain = NinebotFrame.preComm
         let encrypted = try enc.encryptPreComm(plain)
         XCTAssertNotEqual(encrypted, plain)
@@ -28,7 +28,7 @@ final class Encryption2Tests: XCTestCase {
     }
 
     func testPreCommEncryptionChangesBody() throws {
-        let enc = Encryption2(bluetoothName: "NB1234567890AB")
+        let enc = Encryption2(bluetoothName: "JB1234567890AB")
         let plain = NinebotFrame.preComm
         let encrypted = try enc.encryptPreComm(plain)
         // 头部 3 字节（5A A5 LEN）不变，正文被加密
@@ -37,7 +37,7 @@ final class Encryption2Tests: XCTestCase {
     }
 
     func testSessionEncryptDecryptRoundTrip() throws {
-        let enc = Encryption2(bluetoothName: "NB1234567890AB")
+        let enc = Encryption2(bluetoothName: "JB1234567890AB")
         let pwd = [UInt8](repeating: 0xAB, count: 16)
         let authParam = [UInt8](repeating: 0xCD, count: 16)
         try enc.establishSession(password16: pwd, authParam16: authParam)
@@ -55,7 +55,7 @@ final class Encryption2Tests: XCTestCase {
     }
 
     func testSessionCounterInFrame() throws {
-        let enc = Encryption2(bluetoothName: "NB1234567890AB")
+        let enc = Encryption2(bluetoothName: "JB1234567890AB")
         try enc.establishSession(password16: [UInt8](repeating: 1, count: 16),
                                  authParam16: [UInt8](repeating: 2, count: 16))
         let plain = NinebotFrame.readProfile
@@ -68,7 +68,7 @@ final class Encryption2Tests: XCTestCase {
     }
 
     func testTamperedCiphertextFailsMac() throws {
-        let enc = Encryption2(bluetoothName: "NB1234567890AB")
+        let enc = Encryption2(bluetoothName: "JB1234567890AB")
         try enc.establishSession(password16: [UInt8](repeating: 1, count: 16),
                                  authParam16: [UInt8](repeating: 2, count: 16))
         let plain = NinebotFrame.readProfile
@@ -79,7 +79,7 @@ final class Encryption2Tests: XCTestCase {
     }
 
     func testWrongCounterFailsMac() throws {
-        let enc = Encryption2(bluetoothName: "NB1234567890AB")
+        let enc = Encryption2(bluetoothName: "JB1234567890AB")
         try enc.establishSession(password16: [UInt8](repeating: 1, count: 16),
                                  authParam16: [UInt8](repeating: 2, count: 16))
         let plain = NinebotFrame.readProfile
@@ -92,10 +92,10 @@ final class Encryption2Tests: XCTestCase {
     }
 
     func testDifferentSessionsProduceDifferentCiphertext() throws {
-        let enc1 = Encryption2(bluetoothName: "NB1234567890AB")
+        let enc1 = Encryption2(bluetoothName: "JB1234567890AB")
         try enc1.establishSession(password16: [UInt8](repeating: 1, count: 16),
                                   authParam16: [UInt8](repeating: 2, count: 16))
-        let enc2 = Encryption2(bluetoothName: "NB1234567890AB")
+        let enc2 = Encryption2(bluetoothName: "JB1234567890AB")
         try enc2.establishSession(password16: [UInt8](repeating: 3, count: 16),
                                   authParam16: [UInt8](repeating: 2, count: 16))
         let plain = NinebotFrame.readProfile
@@ -105,7 +105,7 @@ final class Encryption2Tests: XCTestCase {
     }
 
     func testCounterValidation() throws {
-        let enc = Encryption2(bluetoothName: "NB1234567890AB")
+        let enc = Encryption2(bluetoothName: "JB1234567890AB")
         try enc.establishSession(password16: [UInt8](repeating: 1, count: 16),
                                  authParam16: [UInt8](repeating: 2, count: 16))
         XCTAssertThrowsError(try enc.encryptSn(NinebotFrame.readProfile, counter: 0))
@@ -113,12 +113,12 @@ final class Encryption2Tests: XCTestCase {
     }
 
     func testSessionNotEstablishedThrows() {
-        let enc = Encryption2(bluetoothName: "NB1234567890AB")
+        let enc = Encryption2(bluetoothName: "JB1234567890AB")
         XCTAssertThrowsError(try enc.encryptSn(NinebotFrame.readProfile, counter: 1))
     }
 
     func testInvalidPasswordLength() {
-        let enc = Encryption2(bluetoothName: "NB1234567890AB")
+        let enc = Encryption2(bluetoothName: "JB1234567890AB")
         XCTAssertThrowsError(try enc.establishSession(password16: [UInt8](repeating: 1, count: 15),
                                                       authParam16: [UInt8](repeating: 2, count: 16)))
     }

@@ -32,9 +32,9 @@ final class NinebotFrameTests: XCTestCase {
     }
 
     func testAuthFullFrame() {
-        let sn = Array("NB1234567890AB".utf8)
+        let sn = Array("JB1234567890AB".utf8)
         let frame = NinebotFrame.authHeader + sn
-        XCTAssertEqual(frame, Hex.decode("5AA50E3E045D00") + Array("NB1234567890AB".utf8))
+        XCTAssertEqual(frame, Hex.decode("5AA50E3E045D00") + Array("JB1234567890AB".utf8))
         XCTAssertEqual(frame.count, 7 + 14)
     }
 

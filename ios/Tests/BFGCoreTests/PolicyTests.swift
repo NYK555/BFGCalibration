@@ -209,28 +209,28 @@ final class PolicyTests: XCTestCase {
     func testAuthRepairOffer() {
         XCTAssertTrue(AuthRepairOffer.isAuthTimeout("AUTH无回复"))
         XCTAssertFalse(AuthRepairOffer.isAuthTimeout("蓝牙断开"))
-        XCTAssertTrue(AuthRepairOffer.hasExactVehicleIdentity(mac: "AA:BB:CC:DD:EE:FF", serial: "NB1234567890AB"))
-        XCTAssertFalse(AuthRepairOffer.hasExactVehicleIdentity(mac: "invalid", serial: "NB1234567890AB"))
+        XCTAssertTrue(AuthRepairOffer.hasExactVehicleIdentity(mac: "AA:BB:CC:DD:EE:FF", serial: "JB1234567890AB"))
+        XCTAssertFalse(AuthRepairOffer.hasExactVehicleIdentity(mac: "invalid", serial: "JB1234567890AB"))
     }
 
     // MARK: - DeviceRecord
 
     func testDeviceRecordEffectiveSn() {
-        let record = DeviceRecord(id: 1, mac: "AA:BB:CC:DD:EE:FF", sn: "NB1234567890AB",
+        let record = DeviceRecord(id: 1, mac: "AA:BB:CC:DD:EE:FF", sn: "JB1234567890AB",
                                   name: "", deviceType: "", password16: [UInt8](repeating: 0, count: 16),
                                   source: "test")
-        XCTAssertEqual(record.effectiveSn, "NB1234567890AB")
+        XCTAssertEqual(record.effectiveSn, "JB1234567890AB")
     }
 
     func testDeviceRecordSnFromName() {
-        let record = DeviceRecord(id: 1, mac: "", sn: "", name: "NB1234567890AB",
+        let record = DeviceRecord(id: 1, mac: "", sn: "", name: "JB1234567890AB",
                                   deviceType: "", password16: [UInt8](repeating: 0, count: 16),
                                   source: "test")
-        XCTAssertEqual(record.effectiveSn, "NB1234567890AB")
+        XCTAssertEqual(record.effectiveSn, "JB1234567890AB")
     }
 
     func testDeviceRecordWipe() {
-        var record = DeviceRecord(id: 1, mac: "", sn: "NB1234567890AB", name: "",
+        var record = DeviceRecord(id: 1, mac: "", sn: "JB1234567890AB", name: "",
                                   deviceType: "", password16: [UInt8](repeating: 0xAB, count: 16),
                                   source: "test")
         record.wipe()
@@ -257,8 +257,8 @@ final class PairingCredentialStoreTests: XCTestCase {
     func testInMemoryStoreSaveLoad() {
         let store = InMemoryCredentialStore()
         let pwd = [UInt8](repeating: 0xAB, count: 32)
-        XCTAssertTrue(store.save(deviceKey: "NB1234567890AB", serial: "NB1234567890AB", password32: pwd))
-        XCTAssertEqual(store.load(deviceKey: "NB1234567890AB"), pwd)
+        XCTAssertTrue(store.save(deviceKey: "JB1234567890AB", serial: "JB1234567890AB", password32: pwd))
+        XCTAssertEqual(store.load(deviceKey: "JB1234567890AB"), pwd)
     }
 
     func testInMemoryStoreInvalidSerial() {
@@ -268,13 +268,13 @@ final class PairingCredentialStoreTests: XCTestCase {
 
     func testInMemoryStoreInvalidPassword() {
         let store = InMemoryCredentialStore()
-        XCTAssertFalse(store.save(deviceKey: "NB1234567890AB", serial: "NB1234567890AB", password32: [UInt8](repeating: 0, count: 16)))
+        XCTAssertFalse(store.save(deviceKey: "JB1234567890AB", serial: "JB1234567890AB", password32: [UInt8](repeating: 0, count: 16)))
     }
 
     func testInMemoryStoreDelete() {
         let store = InMemoryCredentialStore()
-        store.save(deviceKey: "NB1234567890AB", serial: "NB1234567890AB", password32: [UInt8](repeating: 0, count: 32))
-        store.delete(deviceKey: "NB1234567890AB")
-        XCTAssertNil(store.load(deviceKey: "NB1234567890AB"))
+        store.save(deviceKey: "JB1234567890AB", serial: "JB1234567890AB", password32: [UInt8](repeating: 0, count: 32))
+        store.delete(deviceKey: "JB1234567890AB")
+        XCTAssertNil(store.load(deviceKey: "JB1234567890AB"))
     }
 }
