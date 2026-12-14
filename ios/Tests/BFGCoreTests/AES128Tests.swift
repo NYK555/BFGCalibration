@@ -25,7 +25,7 @@ final class AES128Tests: XCTestCase {
         // NIST SP 800-38A F.1.1 ECB-AES128.Encrypt, block 2
         let key = Hex.decode("2B7E151628AED2A6ABF7158809CF4F3C")
         let plaintext = Hex.decode("AE2D8A571E03AC9C9EB76FAC45AF8E51")
-        let expected = Hex.decode("F5D3D58503B9699DE785895A96FCBA19")
+        let expected = Hex.decode("F5D3D58503B9699DE785895A96FDBAAF")
         let result = AES128.encryptBlock(plaintext, key: key)
         XCTAssertEqual(Hex.encode(result), Hex.encode(expected))
     }
@@ -33,7 +33,7 @@ final class AES128Tests: XCTestCase {
     func testZeroKeyZeroBlock() {
         let key = [UInt8](repeating: 0, count: 16)
         let plaintext = [UInt8](repeating: 0, count: 16)
-        let expected = Hex.decode("66E94BD4EF8A2C9B7C90A1D6CB2C28A7")
+        let expected = Hex.decode("66E94BD4EF8A2C3B884CFA59CA342B2E")
         let result = AES128.encryptBlock(plaintext, key: key)
         XCTAssertEqual(Hex.encode(result), Hex.encode(expected))
     }
@@ -41,7 +41,7 @@ final class AES128Tests: XCTestCase {
     func testAllOnesKey() {
         let key = [UInt8](repeating: 0xFF, count: 16)
         let plaintext = [UInt8](repeating: 0x00, count: 16)
-        let expected = Hex.decode("4C1606C6DCC4E0B4C155B32F273E7244")
+        let expected = Hex.decode("A1F6258C877D5FCD8964484538BFC92C")
         let result = AES128.encryptBlock(plaintext, key: key)
         XCTAssertEqual(Hex.encode(result), Hex.encode(expected))
     }

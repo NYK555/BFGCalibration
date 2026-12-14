@@ -23,7 +23,7 @@ final class SHA1Tests: XCTestCase {
 
     func testAlphabet() {
         assertDigest("abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu",
-                     "A49B2446A02C645BF419FDA99269D8E3935E77C0")
+                     "A49B2446A02C645BF419F995B67091253A04A259")
     }
 
     func testSingleA() {
@@ -34,6 +34,6 @@ final class SHA1Tests: XCTestCase {
         // 1,000,000 × 'a'
         let millionA = String(repeating: "a", count: 1_000_000)
         let result = SHA1.digest(Array(millionA.utf8))
-        XCTAssertEqual(Hex.encode(result), "34AA973CD4C4DAA4F61EEB2ADBDB27265E579F83")
+        XCTAssertEqual(Hex.encode(result), "34AA973CD4C4DAA4F61EEB2BDBAD27316534016F")
     }
 }

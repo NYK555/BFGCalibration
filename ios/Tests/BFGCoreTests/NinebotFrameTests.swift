@@ -52,14 +52,16 @@ final class NinebotFrameTests: XCTestCase {
 
     func testWriteDisConfigBuilder() {
         let frame = NinebotFrame.writeDisConfig(0x53)
-        XCTAssertEqual(frame, Hex.decode("5AA5023E010202925300"))
+        XCTAssertEqual(frame, Hex.decode("5AA5023E0102925300"))
     }
 
     func testIsFrame() {
-        let frame = Hex.decode("5AA5013E04045B00")
-        XCTAssertTrue(NinebotFrame.isFrame(frame, src: 0x04, dst: 0x3E, cmd: 0x5B))
-        XCTAssertFalse(NinebotFrame.isFrame(frame, src: 0x10, dst: 0x3E, cmd: 0x5B))
-        XCTAssertFalse(NinebotFrame.isFrame([], src: 0x04, dst: 0x3E, cmd: 0x5B))
+        // PRE_COMM 帧：5A A5 00 3E 04 5B 00
+        //   src = p[3] = 0x3E(phone), dst = p[4] = 0x04(bleBoard), cmd = p[5] = 0x5B
+        let frame = Hex.decode("5AA5003E045B00")
+        XCTAssertTrue(NinebotFrame.isFrame(frame, src: 0x3E, dst: 0x04, cmd: 0x5B))
+        XCTAssertFalse(NinebotFrame.isFrame(frame, src: 0x10, dst: 0x04, cmd: 0x5B))
+        XCTAssertFalse(NinebotFrame.isFrame([], src: 0x3E, dst: 0x04, cmd: 0x5B))
     }
 
     func testIsReadAckFrom() {
