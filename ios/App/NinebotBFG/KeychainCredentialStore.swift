@@ -60,4 +60,24 @@ public final class KeychainCredentialStore: PairingCredentialStore {
     private func normalize(_ key: String) -> String {
         key.replacingOccurrences(of: ":", with: "").uppercased()
     }
+
+    /// 列出所有已配对车辆的 SN（钥匙串里的 account 就是 SN）。
+    ///
+    /// 冷启动后没有扫描结果时，「连接车辆」也要能列出历史配对过的车，
+    /// 否则用户每次都得从空列表开始。
+    public func pairedSerials() -> [String] {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecReturnAttributes as String: true,
+            kSecMatchLimit as String: kSecMatchLimitAll,
+        ]
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+              let items = result as? [[String: Any]] else { return [] }
+        return items
+            .compactMap { $0[kSecAttrAccount as String] as? String }
+            .filter { DeviceRecord.isFourteenCharSN($0) }
+            .sorted()
+    }
 }

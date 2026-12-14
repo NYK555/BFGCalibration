@@ -1,459 +1,1134 @@
 import SwiftUI
 import BFGCore
 
-/// 主界面：扫描连接 → 配对 → 读取 → 选择电压/容量写入 → 回读核验，底部实时日志。
+/// 主界面。
 ///
-/// 真机通过 CoreBluetooth 连接车辆。真车 BLE 行为需真车验证。
+/// 结构严格对齐 Android 实际的 `bfg-calibration-flow.html`：
+/// 顶部标题栏 + 可滚动内容 + 底部三 tab，流程页走 header 的返回按钮。
+///
+/// 每个 screen 对应 HTML 里的一个 template 函数：
+/// `homeTemplate` / `vehiclesTemplate` / `settingsTemplate` / `vehicleListTemplate` /
+/// `readyTemplate` / `progressTemplate` / `reviewTemplate` / `writeTemplate` /
+/// `writeProgressTemplate` / `postWriteCheckTemplate` / `scanTemplate`。
 struct ContentView: View {
-    @State private var status = "就绪"
-    @State private var sn = ""
-    /// 电池真实满容量（mAh），用于判定 0x1C 是溢出还是电压基准失配。
-    @State private var realCapacityMahInput: Int = 80000
-    @State private var result: Readout?
-    @State private var busy = false
-    @State private var client: BFGClient?
-    @State private var diag = DiagnosticRecorder()
+    @StateObject private var session = BFGSession()
     @StateObject private var logger = AppLogger.shared
-    @State private var showFullLog = false
-
-    // 写入选择：容量用 mAh 精确值（避免 Double 浮点误差导致查表失败）
-    @State private var selectedVoltage = 48
-    @State private var selectedCapacityMah = 20000
-
-    // 设备列表
-    @State private var scanning = false
-    @State private var deviceList: [DiscoveredDevice] = []
-    @State private var showDevicePicker = false
-    @State private var pendingTransport: BleTransport?
-    /// 当前已连接的传输层（配对/恢复会话后复用，避免重复握手）
-    @State private var connectedTransport: BleTransport?
-    /// 车原始蓝牙名（密钥由它派生，必须与配对时完全一致）
-    @State private var deviceRawName = ""
-
-    struct Readout {
-        var profile: Int
-        var soc: Int
-        var capacity: Int
-        var voltage: Int
-        /// 仪表 0x92 原始值（与 Profile 的电压档是两个独立模块）
-        var disConfigRaw: Int = -1
-        var disVoltage: Int = -1
-        /// 诊断读取的原始值（只读，不参与写入判断）
-        var diagnostics: [String: Int] = [:]
-        /// 仪表电量百分比（DIS 0xB5），仪表实际显示的值
-        var disSoc: Int = -1
-        /// 剩余容量（DIS 0x44）
-        var remainingMah: Int = -1
-        /// 0x44/0x1C 是否与 SOC 吻合（验证 0x1C 是满容量）
-        var capacityRatioMatchesSoc = false
-        /// 计量模块参考电压（V），来自 DIS 0xB1
-        var referenceVoltage: Double = -1
-        /// 0x1C × 参考电压 得到的能量（Wh）
-        var energyWhStored: Int?
-    }
-
-    /// 当前车的原车参数备份。
-    @State private var backup: VehicleBackup?
-    @State private var showRestoreConfirm = false
-    @State private var backupStore = BackupStore()
-
-    /// 当前电压下可选的容量（mAh，来自 profile 表）。
-    private var capacityOptions: [Int] {
-        BfgProfileCatalog.capacities(forVoltage: selectedVoltage)
-    }
+    @State private var showLog = false
 
     var body: some View {
-        NavigationStack {
+        ZStack {
+            NBTheme.bg.ignoresSafeArea()
+
             VStack(spacing: 0) {
-                Form {
-                    Section("连接") {
-                        Button(action: { Task { await startScan() } }) {
-                            Text(sn.isEmpty ? "扫描车辆" : "重新扫描")
-                        }
-                        .disabled(busy || scanning)
-                        if scanning {
-                            HStack {
-                                ProgressView()
-                                Text("扫描中…")
-                            }
-                        }
-                        if !sn.isEmpty {
-                            Text("已连接：\(sn)")
-                        }
+                NBHeader(
+                    title: headerTitle,
+                    subtitle: headerSubtitle,
+                    showsBack: showsBack,
+                    onBack: { session.back() },
+                    onSettings: showsBack ? nil : { session.showTab(.settings) }
+                )
+
+                ScrollView {
+                    VStack(spacing: 0) {
+                        page
                     }
-
-                    Section("读取") {
-                        Button(action: { Task { await read() } }) {
-                            Text("读取电量参数")
-                        }
-                        .disabled(busy || sn.isEmpty)
-                        if let r = result {
-                            // 以仪表为准：仪表显示是用户实际看到的，且 0x92 编码已实证可用。
-                            let meterVoltage = r.disVoltage > 0 ? r.disVoltage : BfgProfileCatalog.nominalVoltage(r.profile)
-                            let gaugeVoltage = BfgProfileCatalog.nominalVoltage(r.profile)
-                            LabeledContent("仪表显示电压（准）", value: "\(meterVoltage) V")
-                            LabeledContent("仪表配置 0x92", value: "0x\(String(format: "%02X", r.disConfigRaw))")
-                            LabeledContent("计量模块电压", value: gaugeVoltage > 0 ? "\(gaugeVoltage) V" : "无法识别")
-                            LabeledContent("Profile", value: "0x\(String(format: "%02X", r.profile))")
-                            LabeledContent("仪表电量 0xB5（准）", value: r.disSoc >= 0 ? "\(r.disSoc)%" : "未读到")
-                            LabeledContent("Profile 容量档", value: BfgProfileCatalog.capacityText(BfgProfileCatalog.expectedCore(r.profile)))
-                            LabeledContent("BFG 计量 SOC", value: "\(r.soc)%")
-                            if r.capacity > 0 {
-                                LabeledContent("满容量 0x1C", value: "\(r.capacity) mAh（\(BfgProfileCatalog.capacityText(r.capacity))）")
-                            }
-                            if r.disSoc >= 0, r.disSoc != r.soc {
-                                Text("仪表电量 \(r.disSoc)% 与 BFG 计量 SOC \(r.soc)% 不一致。仪表以 0xB5 为准，计量板独立计算。")
-                                    .font(.footnote)
-                                    .foregroundColor(.orange)
-                            }
-                            // 0x1C 是**满容量**（BAT_TOTAL_CAPACITY 语义），不是剩余容量。
-                            // 实测：0x44/0x1C = 81.00%，与仪表 SOC 81% 完全吻合 → 0x1C 是分母。
-                            if r.capacityRatioMatchesSoc {
-                                LabeledContent("0x44/0x1C", value: String(format: "%.2f%%（与 SOC 一致）", Double(r.remainingMah) / Double(r.capacity) * 100))
-                            }
-
-                            if meterVoltage > 0, gaugeVoltage > 0, meterVoltage != gaugeVoltage {
-                                VStack(alignment: .leading, spacing: 6) {
-                                    Text("计量模块记的是 \(gaugeVoltage)V，仪表显示 \(meterVoltage)V。以仪表为准，计量模块需要改成 \(meterVoltage)V。")
-                                        .font(.footnote)
-                                        .foregroundColor(.orange)
-                                    Button(role: .destructive, action: { Task { await correctGaugeVoltage(to: meterVoltage) } }) {
-                                        Text("按仪表校正计量模块为 \(meterVoltage)V")
-                                    }
-                                    .disabled(busy || sn.isEmpty)
-                                    .font(.footnote)
-                                }
-                            }
-
-                            // 容量偏差分析：用能量守恒区分「16 位溢出」和「电压基准失配」。
-                            if r.capacity > 0, r.referenceVoltage > 0 {
-                                VStack(alignment: .leading, spacing: 6) {
-                                    LabeledContent("0x1C × 0xB1",
-                                                   value: "\(r.energyWhStored ?? 0) Wh")
-                                    HStack {
-                                        Text("电池真实容量")
-                                            .font(.footnote)
-                                        Spacer()
-                                        TextField("例如 80000", value: $realCapacityMahInput, format: .number)
-                                            .keyboardType(.numberPad)
-                                            .multilineTextAlignment(.trailing)
-                                            .frame(width: 110)
-                                        Text("mAh").font(.footnote)
-                                    }
-                                    if let why = CapacityBasisMismatch.explanation(
-                                        registerFull: r.capacity,
-                                        realCapacity: realCapacityMahInput,
-                                        referenceVoltage: r.referenceVoltage) {
-                                        Text(why)
-                                            .font(.footnote)
-                                            .foregroundColor(.orange)
-                                        if let v = CapacityBasisMismatch.inferRealNominalVoltage(
-                                            registerFull: r.capacity,
-                                            referenceVoltage: r.referenceVoltage,
-                                            realCapacity: realCapacityMahInput) {
-                                            Text("反推电池标称电压 \(String(format: "%.2f", v))V"
-                                                + (CapacityBasisMismatch.batteryPackHint(nominalVoltage: v).map { "（\($0)）" } ?? "")
-                                                + "。计量模块按 \(String(format: "%.2f", r.referenceVoltage))V 折算，属于电压体系失配。")
-                                                .font(.footnote)
-                                                .foregroundColor(.secondary)
-                                        }
-                                    }
-                                    Text("0x1C 是 16 位寄存器（上限 \(CapacityBasisMismatch.maxRegisterValue)mAh）。"
-                                        + "它可能因电压基准不同而偏小，不一定代表电池容量真的不足。")
-                                        .font(.footnote)
-                                        .foregroundColor(.secondary)
-                                }
-                            }
-
-                            if !r.diagnostics.isEmpty {
-                                DisclosureGroup("诊断读数（只读，仅供参考）") {
-                                    if let wide = r.diagnostics["DIS:0x92x2"] {
-                                        LabeledContent("0x92 双字节", value: String(format: "0x%04X", wide))
-                                    }
-                                    Text("这些寄存器仅用于核实仪表配置位宽，不参与任何写入判断。")
-                                        .font(.footnote)
-                                        .foregroundColor(.secondary)
-                                }
-                                .font(.footnote)
-                            }
-                        }
-                    }
-
-                    backupSection
-
-                    writeSection
-
-                    Section("状态") {
-                        Text(status)
-                    }
+                    .padding(.horizontal, NBTheme.pageH)
+                    .padding(.top, NBTheme.pageTop)
+                    .padding(.bottom, NBTheme.pageBottom)
                 }
-                .frame(maxHeight: .infinity)
+                .scrollDismissesKeyboard(.interactively)
 
-                logPanel
-            }
-            .navigationTitle("NinebotBFG")
-            .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("完整日志") { showFullLog = true }
-                        .font(.footnote)
+                if let tab = bottomTab {
+                    NBBottomNav(active: tab) { session.showTab($0) }
                 }
             }
-            .sheet(isPresented: $showFullLog) { fullLogSheet }
-            .sheet(isPresented: $showDevicePicker) { devicePickerSheet }
+
+            if let modal = session.modal {
+                modalView(modal)
+                    .id(modal.id)
+            }
+        }
+        .tint(NBTheme.accent)
+        .sheet(isPresented: $showLog) { logSheet }
+    }
+
+    // MARK: - 标题栏
+
+    private var headerTitle: String {
+        switch session.screen {
+        case .home: return "BFG 电量校准"
+        case .vehicles: return "车辆管理"
+        case .settings: return "设置"
+        case .pairList: return "选择车辆"
+        case .pairReady: return "准备配对"
+        case .connectReady: return "准备连接"
+        case .pairProgress: return "正在配对"
+        case .connectProgress: return "正在连接"
+        case .review: return "核对车辆信息"
+        case .write: return "参数写入"
+        case .writeProgress: return "正在写入并回读"
+        case .postWriteCheck: return "正在核对写入结果"
+        case .scanProgress: return "正在只读扫描"
+        case .scanResult: return "扫描结果"
         }
     }
 
-    /// 原车参数备份区：读取成功后自动保存，可一键写回。
-    private var backupSection: some View {
-        Section("原车参数备份") {
-            if let b = backup {
-                LabeledContent("备份时间", value: backupTimeText(b.savedAt))
-                LabeledContent("Profile", value: "0x\(String(format: "%02X", b.profile))")
-                LabeledContent("电压", value: "\(b.profileVoltage) V")
-                LabeledContent("容量", value: "\(b.profileCapacity) mAh")
-                LabeledContent("仪表配置", value: "0x\(String(format: "%02X", b.disConfigRaw))")
+    private var headerSubtitle: String {
+        switch session.screen {
+        case .home: return "连接、核对，再进行参数写入"
+        case .vehicles: return "核对完整序列号后再连接"
+        case .settings: return "数据来源与软件说明"
+        case .pairList: return "核对序列号后再继续"
+        case .pairReady: return "需要在车上按键确认"
+        case .connectReady: return "使用已有凭据进行认证"
+        case .pairProgress, .connectProgress: return session.maskedSn
+        case .review: return "确认数据无误后再写入"
+        case .write: return "\(session.maskedSn) · 当前 \(session.meterVoltage) / \(session.meterCapacity)"
+        case .writeProgress: return "\(session.maskedSn) · \(session.voltage)V"
+        case .postWriteCheck: return session.maskedSn
+        case .scanProgress, .scanResult: return session.scanModule.isEmpty ? "车辆寄存器" : session.scanModule
+        }
+    }
 
-                Button(role: .destructive, action: { Task { await restore() } }) {
-                    Text("恢复原车参数")
+    private var showsBack: Bool {
+        switch session.screen {
+        case .home, .vehicles, .settings: return false
+        default: return true
+        }
+    }
+
+    private var bottomTab: NBTab? {
+        switch session.screen {
+        case .home: return .home
+        case .vehicles, .pairList, .review: return .vehicles
+        case .settings: return .settings
+        default: return nil
+        }
+    }
+
+    // MARK: - 页面
+
+    @ViewBuilder
+    private var page: some View {
+        switch session.screen {
+        case .home: homePage
+        case .vehicles: vehiclesPage
+        case .settings: settingsPage
+        case .pairList: pairListPage
+        case .pairReady: readyPage(pairing: true)
+        case .connectReady: readyPage(pairing: false)
+        case .pairProgress: progressPage(pairing: true)
+        case .connectProgress: progressPage(pairing: false)
+        case .review: reviewPage
+        case .write: writePage
+        case .writeProgress: writeProgressPage
+        case .postWriteCheck: postWriteCheckPage
+        case .scanProgress: scanPage(progress: true)
+        case .scanResult: scanPage(progress: false)
+        }
+    }
+
+    // MARK: - 首页（homeTemplate）
+
+    private var homePage: some View {
+        VStack(spacing: 0) {
+            // 当前车辆
+            NBCard {
+                HStack(spacing: 13) {
+                    iconTile("bicycle")
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("当前车辆")
+                            .font(.system(size: 12))
+                            .foregroundColor(NBTheme.muted)
+                        Text(session.vehicleSn.isEmpty ? "尚未选择车辆" : session.vehicleSn)
+                            .font(.system(size: 17, weight: .medium))
+                            .foregroundColor(NBTheme.text)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                        Text(session.vehicleModel.isEmpty ? "核对序列号确认车型再连接" : session.vehicleModel)
+                            .font(.system(size: 12))
+                            .foregroundColor(NBTheme.muted)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                    NBBadge(text: session.connected ? "已连接" : "待连接",
+                            icon: session.connected ? "checkmark.shield" : "shield")
                 }
-                .disabled(busy || sn.isEmpty || !b.isRestorable)
+            }
 
-                if let why = b.notRestorableReason {
-                    Text(why)
-                        .font(.footnote)
-                        .foregroundColor(.orange)
-                } else if let warn = b.restoreWarning {
-                    Text(warn)
-                        .font(.footnote)
-                        .foregroundColor(.orange)
+            // 九号出行（iOS 如实标注不支持）
+            NBCard {
+                VStack(spacing: 0) {
+                    HStack(spacing: 13) {
+                        iconTile("iphone")
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("九号出行")
+                                .font(.system(size: 12))
+                                .foregroundColor(NBTheme.muted)
+                            Text("iOS 不支持")
+                                .font(.system(size: 17, weight: .medium))
+                                .foregroundColor(NBTheme.text)
+                            Text("无法导入 APK，也无法 Root 读取")
+                                .font(.system(size: 12))
+                                .foregroundColor(NBTheme.muted)
+                                .lineLimit(2)
+                        }
+                        Spacer(minLength: 0)
+                        NBBadge(text: "不适用", icon: "nosign",
+                                tint: NBTheme.warning, fill: NBTheme.warningBg)
+                    }
+
+                    HStack(spacing: 9) {
+                        NBSecondaryButton(title: "导入 APK", enabled: false) {
+                            session.present(.importApk)
+                        }
+                        NBPrimaryButton(title: "临时密钥配对") {
+                            session.scanForVehicles()
+                        }
+                    }
+                    .padding(.top, 13)
+
+                    NBAlert(kind: .warning, text: session.platformNote)
+                        .padding(.top, 12)
+                }
+            }
+            .padding(.top, 18)
+
+            // 开始使用
+            NBSection {
+                NBSectionHead(title: "开始使用", note: "请选择一种连接方式")
+                VStack(spacing: 12) {
+                    NBActionCard(
+                        title: "连接车辆",
+                        detail: "使用已有凭据连接，成功后核对车辆信息",
+                        icon: "dot.radiowaves.right",
+                        primary: true
+                    ) {
+                        session.startConnect()
+                    }
+                    NBActionCard(
+                        title: "临时密钥配对",
+                        detail: "在车上确认；彻底结束应用后需重新配对",
+                        icon: "key"
+                    ) {
+                        session.scanForVehicles()
+                    }
+                }
+                NBAlert(kind: .info,
+                        text: "普通连接遇到认证无回复时，可选择临时密钥配对，不会自动覆盖原凭据。")
+                    .padding(.top, 14)
+            }
+
+            // 日志入口（Android 在设置里，这里保留一个不打扰的入口）
+            NBSection {
+                NBSecondaryButton(title: "查看运行日志") { showLog = true }
+            }
+        }
+    }
+
+    private func iconTile(_ systemName: String) -> some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(NBTheme.surface2)
+                .frame(width: 48, height: 48)
+            Image(systemName: systemName)
+                .font(.system(size: 20))
+                .foregroundColor(NBTheme.accent)
+        }
+    }
+
+    // MARK: - 车辆（vehiclesTemplate）
+
+    private var vehiclesPage: some View {
+        VStack(spacing: 0) {
+            NBSectionHead(title: "我的车辆", note: "\(session.vehicles.count) 台")
+
+            if session.vehicles.isEmpty {
+                NBCard {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("尚未找到车辆")
+                            .font(.system(size: 17, weight: .medium))
+                            .foregroundColor(NBTheme.text)
+                        Text("iOS 版通过临时密钥配对获取车辆，配对后车辆会出现在这里。")
+                            .font(.system(size: 12))
+                            .foregroundColor(NBTheme.muted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
             } else {
-                Text("读取成功后会自动保存原车参数，写入前必须已有备份。")
-                    .font(.footnote)
-                    .foregroundColor(.secondary)
-            }
-        }
-    }
-
-    private func backupTimeText(_ date: Date) -> String {
-        let f = DateFormatter()
-        f.dateFormat = "MM-dd HH:mm:ss"
-        return f.string(from: date)
-    }
-
-    /// 用备份把车写回原值。
-    private func restore() async {
-        guard let b = backup, let c = client else { return }
-        let ok = await confirmDialog(
-            title: "恢复原车参数",
-            message: "将把车辆写回：\nProfile 0x\(String(format: "%02X", b.profile))（\(b.profileVoltage)V / \(b.profileCapacity)mAh）\n仪表配置 0x\(String(format: "%02X", b.disConfigRaw))\n\n仅在写入后参数异常时使用。确认恢复？")
-        guard ok else { return }
-
-        busy = true
-        status = "恢复中…"
-        logger.action("开始恢复原车参数")
-        defer { busy = false }
-
-        do {
-            try await ensureSession(c)
-            let r = try await c.restore(from: b)
-            result = Readout(profile: r.profile, soc: r.soc, capacity: r.capacity, voltage: r.nominalVoltage,
-                             disConfigRaw: r.disConfigRaw, disVoltage: DisVoltageConfig.nominalVoltage(r.disConfigRaw),
-                             diagnostics: r.diagnostics, disSoc: r.disSoc,
-                             remainingMah: r.remainingMah,
-                             capacityRatioMatchesSoc: r.capacityRatioMatchesSoc,
-                             referenceVoltage: r.referenceVoltage,
-                             energyWhStored: r.energyWhStored)
-            status = "已恢复原车参数"
-            logger.action("恢复完成：Profile=0x\(String(r.profile, radix: 16)) DIS=0x\(String(r.disConfigRaw, radix: 16))")
-        } catch {
-            status = "恢复失败"
-            logger.error("恢复失败：\(error)")
-        }
-    }
-
-    /// 写入区：电压 + 容量选择。
-    ///
-    /// 容量只能从固件真实支持的档位里选（见 `BfgProfileCatalog`），
-    /// 不做「手动输入任意值」—— 表里没有的容量车端根本不认，写进去等于没写。
-    private var writeSection: some View {
-        Section("写入（电压 + 容量）") {
-            Picker("电池电压", selection: $selectedVoltage) {
-                Text("72V").tag(72)
-                Text("60V").tag(60)
-                Text("48V").tag(48)
-            }
-            .pickerStyle(.segmented)
-            .onChangeCompat(of: selectedVoltage) { _ in
-                let opts = capacityChoices
-                if let first = opts.first {
-                    selectedCapacityMah = first.capacity
-                }
-                logger.info("切换电压为 \(selectedVoltage)V，可选容量：\(opts.map { BfgProfileCatalog.capacityText($0.capacity) }.joined(separator: "、"))")
-            }
-
-            Picker("电池容量", selection: $selectedCapacityMah) {
-                ForEach(capacityChoices, id: \.capacity) { choice in
-                    Text("\(BfgProfileCatalog.capacityText(choice.capacity))  ·  0x\(String(format: "%02X", choice.profile))")
-                        .tag(choice.capacity)
-                }
-            }
-
-            if let profile = selectedProfileByte {
-                LabeledContent("Profile 字节", value: "0x\(String(format: "%02X", profile))")
-                LabeledContent("写入后容量", value: BfgProfileCatalog.capacityText(selectedCapacityMah))
-            }
-
-            Button(action: { Task { await writeBattery() } }) {
-                Text("写入参数")
-            }
-            .disabled(busy || sn.isEmpty || selectedProfileByte == nil)
-
-            Text("只写计量模块 Profile（电压档 + 容量），不动仪表配置。写入后自动回读核验。")
-                .font(.footnote)
-                .foregroundColor(.secondary)
-
-            // 容量上限必须说清楚：Profile 只有 4 位容量码，物理上写不进大容量。
-            Text("容量上限：Profile 的容量只有 4 位（16 档），固件表最大 \(BfgProfileCatalog.capacityText(BfgProfileCatalog.maxSupportedCapacity))。"
-                + "80、88、100、120、150、175 Ah 在协议里没有对应编码，无法写入。"
-                + "若电池标称容量更大，容量档无法按真实值配置 —— 这种车应以「只校正电压」为主。")
-                .font(.footnote)
-                .foregroundColor(.secondary)
-        }
-    }
-
-    /// 当前电压下所有可选容量档位（含对应的 profile 字节）。
-    private var capacityChoices: [(capacity: Int, profile: Int)] {
-        BfgProfileCatalog.profileChoices(forVoltage: selectedVoltage)
-    }
-
-    /// 当前选择对应的 profile 字节。找不到返回 nil（此时禁止写入）。
-    private var selectedProfileByte: Int? {
-        capacityChoices.first { $0.capacity == selectedCapacityMah }?.profile
-    }
-
-    /// 底部实时日志面板。
-    private var logPanel: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text("日志")
-                    .font(.caption.bold())
-                    .foregroundColor(.secondary)
-                Spacer()
-                Button(action: { logger.clear() }) {
-                    Text("清空")
-                        .font(.caption)
-                }
-                Button(action: { exportLog() }) {
-                    Text("导出")
-                        .font(.caption)
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.top, 6)
-
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 2) {
-                        ForEach(logger.snapshot) { line in
-                            Text("[\(line.timeText)] \(line.message)")
-                                .font(.system(size: 10, design: .monospaced))
-                                .foregroundColor(color(for: line.level))
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .id(line.id)
+                VStack(spacing: 10) {
+                    ForEach(Array(session.vehicles.enumerated()), id: \.element.id) { index, device in
+                        NBListItem(
+                            title: device.name,
+                            detail: device.systemConnected ? "系统蓝牙已连接" : "广播中 · RSSI \(device.rssi)",
+                            leadingIcon: "bicycle",
+                            trailing: index == session.selectedVehicleIndex ? "当前" : nil
+                        ) {
+                            session.selectVehicle(at: index)
                         }
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.bottom, 8)
                 }
-                .frame(height: 140)
-                .background(Color(.systemGray6))
-                .onChangeCompat(of: logger.snapshot.count) { _ in
-                    if let last = logger.snapshot.last {
-                        proxy.scrollTo(last.id, anchor: .bottom)
+            }
+
+            NBSecondaryButton(title: "重新读取车辆") {
+                session.scanForVehicles()
+            }
+            .padding(.top, 18)
+        }
+    }
+
+    // MARK: - 设置（settingsTemplate）
+
+    private var settingsPage: some View {
+        VStack(spacing: 0) {
+            // 数据读取方式
+            VStack(spacing: 0) {
+                NBSectionHead(title: "数据读取方式")
+                VStack(spacing: 11) {
+                    NBModeOption(
+                        title: "导入九号出行 APK",
+                        detail: "Android 版在独立环境登录后读取车辆数据。iOS 沙箱不允许，不可用。",
+                        selected: false,
+                        enabled: false
+                    ) { }
+                    NBModeOption(
+                        title: "Root 读取本机",
+                        detail: "Android 版直接读取原机数据。iOS 无此能力，不可用。",
+                        selected: false,
+                        enabled: false
+                    ) { }
+                    NBModeOption(
+                        title: "临时密钥配对",
+                        detail: "在车上按键确认建立配对，凭据保存到钥匙串。iOS 唯一可用的取凭据方式。",
+                        selected: true
+                    ) {
+                        session.scanForVehicles()
                     }
+                }
+            }
+
+            // 备份与恢复
+            NBCard {
+                VStack(alignment: .leading, spacing: 0) {
+                    NBSectionHead(title: "参数备份与恢复", note: nil)
+
+                    NBLabeled(label: "当前车辆", value: session.maskedSn)
+                    NBLabeled(label: "首次原参数", value: session.firstBackup)
+                        .padding(.top, 12)
+                    NBLabeled(label: "最近一次写入前参数", value: session.recentBackup)
+                        .padding(.top, 12)
+                    NBLabeled(label: "最近已确认的写入目标", value: session.lastConfirmedTarget)
+                        .padding(.top, 12)
+
+                    Text("写入前快照保存的是写入前的旧参数，不是这次选择的目标。恢复前会重新连接、读取并核对；备份不保证硬件异常后一定可以恢复。")
+                        .font(.system(size: 12))
+                        .foregroundColor(NBTheme.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.top, 12)
+
+                    NBSecondaryButton(title: "恢复首次原参数",
+                                      enabled: session.recentBackupValid) {
+                        session.restoreBackup()
+                    }
+                    .padding(.top, 12)
+                }
+            }
+            .padding(.top, 18)
+
+            // 维护与说明
+            NBSection {
+                NBSectionHead(title: "维护与说明")
+                VStack(spacing: 10) {
+                    NBListItem(title: "导出最近一次诊断",
+                               detail: "仅在需要排查连接问题时使用",
+                               leadingIcon: "square.and.arrow.up") {
+                        session.exportDiagnostic()
+                    }
+                    NBListItem(title: "关于与使用声明",
+                               detail: "版本 \(appVersion)",
+                               leadingIcon: "info.circle") {
+                        session.present(.license)
+                    }
+                    NBListItem(title: "清空已导入九号出行数据",
+                               detail: "iOS 不涉及，无可清空数据",
+                               leadingIcon: "trash",
+                               enabled: false) { }
+                }
+            }
+
+            // 寄存器只读扫描
+            NBCard {
+                VStack(alignment: .leading, spacing: 0) {
+                    NBSectionHead(title: "寄存器只读扫描", note: nil)
+                    Text("Android 版可扫描 0x00–0xFF 并记录响应。iOS 版暂不提供该功能，避免在未验证的真车路径上发起大量读取。")
+                        .font(.system(size: 12))
+                        .foregroundColor(NBTheme.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    NBSecondaryButton(title: "扫描仪表盘寄存器", enabled: false) {
+                        session.scanRegisters("仪表盘")
+                    }
+                    .padding(.top, 12)
+                    NBSecondaryButton(title: "扫描计量模块寄存器", enabled: false) {
+                        session.scanRegisters("计量模块")
+                    }
+                    .padding(.top, 10)
+                }
+            }
+            .padding(.top, 18)
+        }
+    }
+
+    private var appVersion: String {
+        let v = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+        let b = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
+        return b.isEmpty ? v : "\(v) (\(b))"
+    }
+
+    // MARK: - 选择车辆（vehicleListTemplate）
+
+    private var pairListPage: some View {
+        VStack(spacing: 0) {
+            NBAlert(kind: .warning, text: "仅配对本人拥有或已获授权的车辆。")
+
+            if session.pairScanning {
+                NBCard {
+                    HStack(spacing: 14) {
+                        NBProgressRing(size: 28)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("正在搜索附近车辆")
+                                .font(.system(size: 17, weight: .medium))
+                                .foregroundColor(NBTheme.text)
+                            Text("约 \(session.pairScanSeconds) 秒后结束 · 已找到 \(session.vehicles.count) 台")
+                                .font(.system(size: 12))
+                                .foregroundColor(NBTheme.muted)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                }
+                .padding(.top, 18)
+            }
+
+            if !session.errorMessage.isEmpty, !session.pairScanning {
+                NBAlert(kind: .danger, text: session.errorMessage)
+                    .padding(.top, 18)
+            }
+
+            NBSection {
+                NBSectionHead(title: "附近车辆", note: "已找到 \(session.vehicles.count) 台")
+
+                if session.vehicles.isEmpty && !session.pairScanning {
+                    NBCard {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("没有发现车辆")
+                                .font(.system(size: 17, weight: .medium))
+                                .foregroundColor(NBTheme.text)
+                            Text("1. 打开车辆电源，靠近 1 米内\n2. 关闭「九号出行」，它可能占着车辆\n3. 到系统蓝牙里断开车辆\n4. 回来重新扫描")
+                                .font(.system(size: 12))
+                                .foregroundColor(NBTheme.muted)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                } else {
+                    VStack(spacing: 10) {
+                        ForEach(Array(session.vehicles.enumerated()), id: \.element.id) { index, device in
+                            NBListItem(
+                                title: device.name,
+                                detail: device.systemConnected ? "系统蓝牙已连接" : "RSSI \(device.rssi)",
+                                leadingIcon: "bicycle"
+                            ) {
+                                session.selectForPairing(at: index)
+                            }
+                        }
+                    }
+                }
+            }
+
+            NBSecondaryButton(title: "重新扫描") {
+                session.scanForVehicles()
+            }
+            .padding(.top, 18)
+        }
+    }
+
+    // MARK: - 准备连接 / 准备配对（readyTemplate）
+
+    private func readyPage(pairing: Bool) -> some View {
+        VStack(spacing: 0) {
+            if !session.errorMessage.isEmpty {
+                NBAlert(kind: .danger, text: session.errorMessage)
+            }
+
+            ZStack {
+                Circle()
+                    .fill(NBTheme.successBg)
+                    .frame(width: 70, height: 70)
+                Image(systemName: pairing ? "key" : "dot.radiowaves.left")
+                    .font(.system(size: 26))
+                    .foregroundColor(NBTheme.success)
+            }
+            .padding(.top, 12)
+            .padding(.bottom, 18)
+
+            VStack(spacing: 7) {
+                Text("车辆已准备好")
+                    .font(.system(size: 22, weight: .medium))
+                    .foregroundColor(NBTheme.text)
+                Text("请最后核对车辆信息，再发起\(pairing ? "配对" : "连接")。")
+                    .font(.system(size: 13))
+                    .foregroundColor(NBTheme.muted)
+                    .multilineTextAlignment(.center)
+            }
+
+            NBCard {
+                NBInfoList {
+                    NBInfoRow(label: "车辆序列号", value: session.vehicleSn)
+                    NBInfoRow(label: "车辆状态", value: "已开机")
+                    NBInfoRow(label: "连接方式",
+                              value: pairing ? "车端确认配对" : "已有凭据认证",
+                              last: true)
+                }
+            }
+            .padding(.top, 18)
+
+            if pairing {
+                NBAlert(kind: .warning,
+                        text: "密钥只在本次运行期间有效；彻底结束应用后需重新配对。九号出行可能也需要再次配对。")
+                    .padding(.top, 18)
+            }
+
+            NBSection {
+                NBPrimaryButton(title: pairing ? "发起配对" : "发起连接") {
+                    session.beginConnection()
+                }
+                NBSecondaryButton(title: "取消") {
+                    session.go(.home)
+                }
+                .padding(.top, 10)
+            }
+        }
+    }
+
+    // MARK: - 连接进度（progressTemplate）
+
+    private func progressPage(pairing: Bool) -> some View {
+        VStack(spacing: 0) {
+            NBProgressRing()
+                .padding(.top, 34)
+                .padding(.bottom, 20)
+
+            VStack(spacing: 7) {
+                Text(session.busyMessage.isEmpty
+                     ? (pairing ? "请在车上按键确认" : "正在验证车辆凭据")
+                     : session.busyMessage)
+                    .font(.system(size: 22, weight: .medium))
+                    .foregroundColor(NBTheme.text)
+                    .multilineTextAlignment(.center)
+                Text(pairing ? "保持车辆开启，确认后会自动读取车辆信息。"
+                             : "请勿切换到其他蓝牙应用。")
+                    .font(.system(size: 13))
+                    .foregroundColor(NBTheme.muted)
+                    .multilineTextAlignment(.center)
+            }
+
+            NBCard {
+                NBInfoList {
+                    NBInfoRow(label: "车辆", value: session.vehicleSn)
+                    NBInfoRow(label: "当前步骤",
+                              value: pairing ? "等待车端确认" : "安全认证",
+                              last: true)
+                }
+            }
+            .padding(.top, 18)
+
+            NBSecondaryButton(title: "取消") {
+                session.cancelOperation()
+            }
+            .padding(.top, 18)
+        }
+    }
+
+    // MARK: - 核对（reviewTemplate）
+
+    private var reviewPage: some View {
+        VStack(spacing: 0) {
+            if let result = session.result {
+                NBAlert(
+                    kind: result == .success ? .success : .danger,
+                    text: result == .success
+                        ? "写入并回读成功\n\(session.writeTarget == .dashboard ? "仪表盘电压配置已回读。断电后是否保持，请重启车辆再确认。" : "计量模块电压与容量已更新，车辆断电重启后可能恢复。")"
+                        : "本次写入未确认\n\(session.errorMessage.isEmpty ? "请重新连接读取当前数据，再决定是否重试。" : session.errorMessage)"
+                )
+                .padding(.bottom, 18)
+            }
+
+            if !session.errorMessage.isEmpty, session.result == nil {
+                NBAlert(kind: .danger, text: session.errorMessage)
+            }
+
+            NBCard {
+                VStack(spacing: 0) {
+                    HStack(spacing: 13) {
+                        iconTile("bicycle")
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(session.maskedSn)
+                                .font(.system(size: 17, weight: .medium))
+                                .foregroundColor(NBTheme.text)
+                            Text(session.connected ? "蓝牙已连接" : "未连接")
+                                .font(.system(size: 12))
+                                .foregroundColor(NBTheme.muted)
+                        }
+                        Spacer(minLength: 0)
+                        NBBadge(text: "已连接", icon: "checkmark.shield")
+                    }
+
+                    HStack(spacing: 8) {
+                        NBMetric(label: "当前电量", value: "\(session.soc)%")
+                        NBMetric(label: "电池电压", value: session.batteryVoltage)
+                        NBMetric(label: "剩余容量", value: session.remainingCapacity)
+                    }
+                    .padding(.top, 18)
+                }
+            }
+
+            NBSection {
+                NBSectionHead(title: "校准配置", note: "当前读取结果")
+
+                HStack(spacing: 0) {
+                    compareColumn(title: "仪表盘",
+                                  voltage: session.dashboardVoltage,
+                                  capacity: session.dashboardCapacity)
+                    Rectangle().fill(NBTheme.line).frame(width: 1)
+                    compareColumn(title: "计量模块",
+                                  voltage: session.meterVoltage,
+                                  capacity: session.meterCapacity)
+                }
+                .padding(.horizontal, 0)
+                .background(NBTheme.surface)
+                .clipShape(RoundedRectangle(cornerRadius: NBTheme.radius, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: NBTheme.radius, style: .continuous)
+                        .stroke(NBTheme.line, lineWidth: 1)
+                )
+            }
+
+            NBCard {
+                NBInfoList {
+                    NBInfoRow(label: "仪表控制器", value: session.dashboardFirmware)
+                    NBInfoRow(label: "彩屏仪表", value: session.colorDisplayFirmware)
+                    NBInfoRow(label: "中控", value: session.centreFirmware)
+                    NBInfoRow(label: "计量模块", value: session.meterFirmware, last: true)
+                }
+            }
+            .padding(.top, 18)
+
+            NBAlert(kind: .warning,
+                    text: "本页读取结果仅供参考，请核对车辆实际配置；不能仅凭本页数据判断电池或车辆状态。")
+                .padding(.top, 18)
+
+            NBSection {
+                NBPrimaryButton(title: session.result == nil ? "进入参数写入" : "再次写入") {
+                    session.go(.write)
+                }
+                NBSecondaryButton(title: "重新读取当前数据") {
+                    Task { await session.readCurrent() }
+                }
+                .padding(.top, 10)
+            }
+        }
+    }
+
+    private func compareColumn(title: String, voltage: String, capacity: String) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text(title)
+                .font(.system(size: 12))
+                .foregroundColor(NBTheme.muted)
+            compareRow("校准电压", voltage)
+            compareRow("校准容量", capacity)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(15)
+    }
+
+    private func compareRow(_ label: String, _ value: String) -> some View {
+        HStack {
+            Text(label)
+                .font(.system(size: 13))
+                .foregroundColor(NBTheme.muted)
+            Spacer(minLength: 8)
+            Text(value)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(NBTheme.text)
+        }
+        .padding(.top, 8)
+    }
+
+    // MARK: - 参数写入（writeTemplate）
+
+    private var writePage: some View {
+        VStack(spacing: 0) {
+            VStack(spacing: 0) {
+                NBSectionHead(title: "选择写入位置", note: "作用范围不同")
+                VStack(spacing: 11) {
+                    NBModeOption(
+                        title: "仪表盘电压写入",
+                        detail: "只写入仪表盘电压配置；需要四项固件版本全部匹配。",
+                        tag: "持久配置·高风险",
+                        tagForeground: NBTheme.warning,
+                        tagBackground: NBTheme.warningBg,
+                        selected: session.writeTarget == .dashboard
+                    ) {
+                        session.setWriteTarget(.dashboard)
+                    }
+                    NBModeOption(
+                        title: "计量模块参数写入",
+                        detail: "写入电压与容量，断电重启后可能恢复原值。",
+                        tag: "临时生效",
+                        tagForeground: NBTheme.success,
+                        tagBackground: NBTheme.successBg,
+                        selected: session.writeTarget == .meter
+                    ) {
+                        session.setWriteTarget(.meter)
+                    }
+                }
+            }
+
+            NBSection {
+                NBSectionHead(title: "选择目标电压", note: "48V / 60V / 72V")
+                NBVoltagePicker(voltages: [48, 60, 72], selected: session.voltage) {
+                    session.setVoltage($0)
+                }
+            }
+
+            NBSection {
+                NBSectionHead(title: "选择目标容量",
+                              note: session.writeTarget == .dashboard ? "仪表盘容量暂不可写" : "从小到大排列")
+                NBCapacityPicker(
+                    options: session.capacityOptions,
+                    selected: session.capacityMah,
+                    enabled: session.writeTarget == .meter
+                ) {
+                    session.setCapacity($0)
+                }
+            }
+
+            NBCard {
+                HStack {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("即将写入")
+                            .font(.system(size: 12))
+                            .foregroundColor(NBTheme.muted)
+                        Text(summaryFrom + " → " + summaryTo)
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundColor(NBTheme.text)
+                    }
+                    Spacer(minLength: 0)
+                    Image(systemName: "arrow.right")
+                        .foregroundColor(NBTheme.accent)
+                }
+            }
+            .padding(.top, 18)
+
+            NBAlert(
+                kind: session.writeTarget == .dashboard ? .warning : .success,
+                text: session.writeTarget == .dashboard
+                    ? "仪表盘配置可能在断电后持续生效，已有计量模块损坏案例。写入前会再次显示完整风险说明。"
+                    : "计量模块电压与容量写入后会回读，车辆断电重启后可能恢复原配置。"
+            )
+            .padding(.top, 18)
+
+            if let why = session.writeBlockedReason {
+                NBAlert(kind: .danger, text: why)
+                    .padding(.top, 18)
+
+                if session.writeTarget == .dashboard, !session.readOnlyVehicle {
+                    NBSecondaryButton(title: "查看不支持原因") {
+                        session.showDashboardRequirements()
+                    }
+                    .padding(.top, 10)
+                }
+            }
+
+            NBSection {
+                NBPrimaryButton(
+                    title: session.writeBlockedReason == nil ? "核对并写入" : "当前不可写入",
+                    enabled: session.writeBlockedReason == nil
+                ) {
+                    session.requestWrite()
                 }
             }
         }
     }
 
-    /// 完整日志弹窗。
-    private var fullLogSheet: some View {
+    private var summaryFrom: String {
+        session.writeTarget == .dashboard
+            ? session.dashboardVoltage
+            : "\(session.meterVoltage) · \(session.meterCapacity)"
+    }
+
+    private var summaryTo: String {
+        session.writeTarget == .dashboard
+            ? "\(session.voltage)V"
+            : "\(session.voltage)V · \(session.capacityText)"
+    }
+
+    // MARK: - 写入进度（writeProgressTemplate）
+
+    private var writeProgressPage: some View {
+        VStack(spacing: 0) {
+            NBProgressRing()
+                .padding(.top, 34)
+                .padding(.bottom, 20)
+
+            VStack(spacing: 7) {
+                Text("请保持车辆开启")
+                    .font(.system(size: 22, weight: .medium))
+                    .foregroundColor(NBTheme.text)
+                Text("先重新读取并备份原参数，备份成功后才会写入"
+                     + (session.writeTarget == .dashboard ? "仪表盘电压配置" : "计量模块电压与容量配置") + "。")
+                    .font(.system(size: 13))
+                    .foregroundColor(NBTheme.muted)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            NBCard {
+                NBInfoList {
+                    NBInfoRow(label: "写入位置", value: session.writeTarget.label)
+                    NBInfoRow(label: "目标电压", value: "\(session.voltage)V")
+                    if session.writeTarget == .meter {
+                        NBInfoRow(label: "目标容量", value: session.capacityText)
+                    }
+                    NBInfoRow(label: "当前步骤",
+                              value: session.busyMessage.isEmpty ? "等待安全回读" : session.busyMessage,
+                              last: true)
+                }
+            }
+            .padding(.top, 18)
+        }
+    }
+
+    // MARK: - 写后核对（postWriteCheckTemplate）
+
+    private var postWriteCheckPage: some View {
+        VStack(spacing: 0) {
+            NBProgressRing()
+                .padding(.top, 34)
+                .padding(.bottom, 20)
+
+            VStack(spacing: 7) {
+                Text("二次核对中，请稍等")
+                    .font(.system(size: 22, weight: .medium))
+                    .foregroundColor(NBTheme.text)
+                Text("车辆可能需要约 5 秒更新参数。正在等待并重新读取实际配置，请保持车辆开机。")
+                    .font(.system(size: 13))
+                    .foregroundColor(NBTheme.muted)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    // MARK: - 扫描（scanTemplate）
+
+    private func scanPage(progress: Bool) -> some View {
+        VStack(spacing: 0) {
+            if progress {
+                NBProgressRing()
+                    .padding(.top, 34)
+                    .padding(.bottom, 20)
+            } else {
+                ZStack {
+                    Circle().fill(NBTheme.successBg).frame(width: 70, height: 70)
+                    Image(systemName: "checkmark.circle")
+                        .font(.system(size: 28))
+                        .foregroundColor(NBTheme.success)
+                }
+                .padding(.top, 12)
+                .padding(.bottom, 18)
+            }
+
+            VStack(spacing: 7) {
+                Text(progress ? "正在连接车辆并读取寄存器"
+                              : (session.errorMessage.isEmpty ? "只读扫描完成" : "扫描未完成"))
+                    .font(.system(size: 22, weight: .medium))
+                    .foregroundColor(NBTheme.text)
+                Text(progress
+                     ? "仅发送读取命令。请保持车辆开机并靠近手机。"
+                     : session.errorMessage)
+                    .font(.system(size: 13))
+                    .foregroundColor(NBTheme.muted)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            NBSection {
+                NBPrimaryButton(title: progress ? "取消扫描" : "导出扫描日志") {
+                    progress ? session.cancelOperation() : session.exportDiagnostic()
+                }
+                if !progress {
+                    NBSecondaryButton(title: "返回设置") {
+                        session.go(.settings)
+                    }
+                    .padding(.top, 10)
+                }
+            }
+        }
+    }
+
+    // MARK: - 弹层
+
+    @ViewBuilder
+    private func modalView(_ modal: BFGSession.Modal) -> some View {
+        switch modal {
+        case .wake: wakeModal
+        case .writeConfirm: writeConfirmModal
+        case .dashboardRequirements: dashboardRequirementsModal
+        case .importApk: importApkModal
+        case .loginNinebot: loginModal
+        case .missingVehicle: missingVehicleModal
+        case .license: licenseModal
+        case .clearConfirm: missingVehicleModal
+        case .error(let message): errorModal(message)
+        }
+    }
+
+    private var wakeModal: some View {
+        let pairing = session.screen == .pairReady || session.selectedPairIndex != nil
+        return NBModal(onDismiss: { session.dismissModal() }) {
+            VStack(alignment: .leading, spacing: 0) {
+                NBModalHeader(icon: "power", title: "请先将车辆开机",
+                              detail: "保持车辆在手机附近，并关闭其他正在连接车辆的应用或手机。",
+                              kind: .info)
+                NBCard {
+                    NBInfoList {
+                        NBInfoRow(label: "车辆", value: session.vehicleSn.isEmpty ? "尚未选择车辆" : session.vehicleSn)
+                        NBInfoRow(label: "下一步", value: pairing ? "发起配对" : "发起连接", last: true)
+                    }
+                }
+                .padding(.top, 14)
+
+                NBSecondaryButton(title: "取消") { session.dismissModal() }
+                    .padding(.top, 20)
+                NBPrimaryButton(title: "车辆已开机") { session.confirmWake() }
+                    .padding(.top, 10)
+            }
+        }
+    }
+
+    private var writeConfirmModal: some View {
+        let dash = session.writeTarget == .dashboard
+        return NBModal(onDismiss: { session.dismissModal() }) {
+            VStack(alignment: .leading, spacing: 0) {
+                NBModalHeader(
+                    icon: dash ? "exclamationmark.shield" : "arrow.counterclockwise",
+                    title: "确认写入 \(session.voltage)V" + (dash ? "" : " · \(session.capacityText)"),
+                    detail: dash
+                        ? "先重新读取并自动备份原参数，再阅读高风险说明并二次确认。备份不保证能够恢复。"
+                        : "先重新读取并自动备份原参数，再阅读临时写入风险提醒。断电重启后参数可能恢复。",
+                    kind: dash ? .danger : .warning
+                )
+
+                NBCard {
+                    NBInfoList {
+                        NBInfoRow(label: "车辆", value: session.maskedSn)
+                        NBInfoRow(label: "写入位置", value: session.writeTarget.label)
+                        NBInfoRow(label: "参数变化",
+                                  value: summaryFrom + " → " + summaryTo,
+                                  last: true)
+                    }
+                }
+                .padding(.top, 14)
+                .background(NBTheme.surface3)
+
+                NBSecondaryButton(title: "取消") { session.dismissModal() }
+                    .padding(.top, 20)
+                NBPrimaryButton(title: "确认写入") { session.performWrite() }
+                    .padding(.top, 10)
+            }
+        }
+    }
+
+    private var dashboardRequirementsModal: some View {
+        NBModal(onDismiss: { session.dismissModal() }) {
+            VStack(alignment: .leading, spacing: 0) {
+                NBModalHeader(
+                    icon: "exclamationmark.shield",
+                    title: "当前不可写入仪表盘",
+                    detail: "四项固件须全部匹配，且仪表电压配置须读取成功。不满足时工具不会发送仪表盘写入命令。",
+                    kind: .danger
+                )
+
+                VStack(spacing: 0) {
+                    ForEach(Array(session.dashboardRequirementRows.enumerated()), id: \.offset) { i, row in
+                        VStack(spacing: 0) {
+                            HStack(spacing: 8) {
+                                Text(row.name)
+                                    .font(.system(size: 12))
+                                    .foregroundColor(NBTheme.muted)
+                                Spacer(minLength: 0)
+                                Text("需 \(row.expected)")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundColor(NBTheme.text)
+                                Text("当前 \(row.actual)")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundColor(row.matched ? NBTheme.success : NBTheme.danger)
+                            }
+                            .padding(12)
+                            if i < session.dashboardRequirementRows.count - 1 {
+                                Rectangle().fill(NBTheme.line).frame(height: 1)
+                            }
+                        }
+                    }
+                }
+                .background(NBTheme.surface)
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .stroke(NBTheme.line, lineWidth: 1)
+                )
+                .padding(.top, 16)
+
+                Text("仪表当前电压：\(session.dashboardVoltage)。计量模块临时写入有独立的读取与风险确认条件。")
+                    .font(.system(size: 13))
+                    .foregroundColor(NBTheme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 12)
+
+                NBSecondaryButton(title: "返回") { session.dismissModal() }
+                    .padding(.top, 20)
+                NBPrimaryButton(title: "重新读取") {
+                    session.dismissModal()
+                    Task { await session.readCurrent() }
+                }
+                .padding(.top, 10)
+            }
+        }
+    }
+
+    private var importApkModal: some View {
+        NBModal(onDismiss: { session.dismissModal() }) {
+            VStack(alignment: .leading, spacing: 0) {
+                NBModalHeader(
+                    icon: "shippingbox",
+                    title: "iOS 版不支持导入 APK",
+                    detail: "导入九号出行 APK 依赖 Android 的安装包解析与独立运行环境，iOS 系统不允许应用读取他人安装包。",
+                    kind: .warning
+                )
+                NBSecondaryButton(title: "取消") { session.dismissModal() }
+                    .padding(.top, 20)
+                NBPrimaryButton(title: "改用临时密钥配对") {
+                    session.dismissModal()
+                    session.scanForVehicles()
+                }
+                .padding(.top, 10)
+            }
+        }
+    }
+
+    private var loginModal: some View {
+        NBModal(onDismiss: { session.dismissModal() }) {
+            VStack(alignment: .leading, spacing: 0) {
+                NBModalHeader(
+                    icon: "person.crop.circle.badge.xmark",
+                    title: "iOS 版不提供账号登录",
+                    detail: "九号出行的账号登录与车辆数据库读写只在 Android 版可用。iOS 版通过临时密钥配对直接与车辆建立凭据。",
+                    kind: .warning
+                )
+                NBSecondaryButton(title: "取消") { session.dismissModal() }
+                    .padding(.top, 20)
+                NBPrimaryButton(title: "临时密钥配对") {
+                    session.dismissModal()
+                    session.scanForVehicles()
+                }
+                .padding(.top, 10)
+            }
+        }
+    }
+
+    private var missingVehicleModal: some View {
+        NBModal(onDismiss: { session.dismissModal() }) {
+            VStack(alignment: .leading, spacing: 0) {
+                NBModalHeader(
+                    icon: "bicycle",
+                    title: "还没有可连接的车辆",
+                    detail: "iOS 版无法读取九号出行数据库，请先做一次临时密钥配对，之后就能用「连接车辆」直接连。",
+                    kind: .info
+                )
+                NBSecondaryButton(title: "返回") { session.dismissModal() }
+                    .padding(.top, 20)
+                NBPrimaryButton(title: "临时密钥配对") {
+                    session.dismissModal()
+                    session.scanForVehicles()
+                }
+                .padding(.top, 10)
+            }
+        }
+    }
+
+    private var licenseModal: some View {
+        NBModal(onDismiss: { session.dismissModal() }) {
+            VStack(alignment: .leading, spacing: 0) {
+                NBModalHeader(
+                    icon: "doc.text",
+                    title: "BFG电量校准使用声明",
+                    detail: "本软件是第三方个人开发工具，与九号官方无关。\n\n本软件永久免费，仅供个人使用。请仅用于本人拥有或获授权的车辆。",
+                    kind: .info
+                )
+                NBAlert(kind: .danger,
+                        text: "禁止：收费出售、打包倒卖或冒充官方售后工具。如有人收费出售，请勿付款，并通过官方发布渠道获取。")
+                    .padding(.top, 14)
+                NBCard {
+                    NBInfoList {
+                        NBInfoRow(label: "用户数据", value: "仅保存在本机沙箱内")
+                        NBInfoRow(label: "版本", value: appVersion)
+                        NBInfoRow(label: "软件性质", value: "永久免费第三方工具", last: true)
+                    }
+                }
+                .padding(.top, 14)
+
+                NBSecondaryButton(title: "关闭") { session.dismissModal() }
+                    .padding(.top, 20)
+            }
+        }
+    }
+
+    private func errorModal(_ message: String) -> some View {
+        NBModal(onDismiss: { session.dismissModal() }) {
+            VStack(alignment: .leading, spacing: 0) {
+                NBModalHeader(icon: "xmark.circle",
+                              title: "操作未完成",
+                              detail: message,
+                              kind: .danger)
+                NBPrimaryButton(title: "我知道了") { session.dismissModal() }
+                    .padding(.top, 20)
+            }
+        }
+    }
+
+    // MARK: - 日志
+
+    private var logSheet: some View {
         NavigationStack {
             ScrollView {
-                Text(logger.exportText())
-                    .font(.system(size: 11, design: .monospaced))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(12)
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    ForEach(logger.snapshot) { line in
+                        Text("[\(line.timeText)] \(line.message)")
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundColor(color(for: line.level))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                .padding(12)
             }
-            .navigationTitle("完整日志")
+            .navigationTitle("运行日志")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("完成") { showFullLog = false }
+                    Button("完成") { showLog = false }
                 }
                 ToolbarItem(placement: .navigationBarLeading) {
-                    Button("复制") {
-                        UIPasteboard.general.string = logger.exportText()
-                        logger.info("日志已复制到剪贴板")
-                    }
-                }
-            }
-        }
-    }
-
-    /// 设备列表弹窗：只列出名字含 14 位 SN 的车辆，用户手动点选目标车。
-    private var devicePickerSheet: some View {
-        NavigationStack {
-            List {
-                ForEach(deviceList) { device in
-                    Button(action: { Task { await selectDevice(device) } }) {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(device.displayName)
-                                    .font(.system(.body, design: .monospaced))
-                                if device.rawName != device.name {
-                                    Text(device.rawName)
-                                        .font(.caption)
-                                        .foregroundColor(.secondary)
-                                }
-                                Text(device.systemConnected ? "系统蓝牙已连接" : "广播中")
-                                    .font(.caption)
-                                    .foregroundColor(device.systemConnected ? .teal : .secondary)
-                            }
-                            Spacer()
-                            if device.systemConnected {
-                                Text("已连接")
-                                    .font(.caption)
-                                    .foregroundColor(.teal)
-                            } else {
-                                Text("RSSI \(device.rssi)")
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
-                            }
-                        }
-                    }
-                    .disabled(busy)
-                }
-                if deviceList.isEmpty {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("没有发现 14 位 SN 的车辆")
-                            .font(.headline)
-                        Text("列表只显示名字里带 14 位序列号的设备（例如 4LDAG2629J0590）。\n\n如果车辆就在旁边却扫不到：\n1. 打开车电源，靠近 1 米内\n2. 关掉「九号出行」App（它会一直占着车）\n3. 到 设置 → 蓝牙，把车辆「忽略/断开」\n4. 回来重新扫描")
-                            .font(.footnote)
-                            .foregroundColor(.secondary)
-                    }
-                    .padding(.vertical, 8)
-                }
-            }
-            .navigationTitle("选择车辆")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("重新扫描") { showDevicePicker = false; Task { await startScan() } }
-                }
-                ToolbarItem(placement: .navigationBarLeading) {
-                    Button("关闭") { showDevicePicker = false }
+                    Button("导出") { session.shareLog() }
                 }
             }
         }
@@ -461,334 +1136,11 @@ struct ContentView: View {
 
     private func color(for level: AppLogger.LogLine.Level) -> Color {
         switch level {
-        case .info: return .secondary
-        case .action: return .primary
-        case .error: return .red
-        case .core: return .teal
+        case .info: return NBTheme.muted
+        case .action: return NBTheme.text
+        case .error: return NBTheme.danger
+        case .core: return NBTheme.accent
         }
-    }
-
-    private func makeClient(transport: BFGTransport) -> BFGClient {
-        BFGClient(transport: transport, credentials: KeychainCredentialStore(), diag: diag, backups: backupStore)
-    }
-
-    /// 第一步：扫描附近 BLE 设备（只收 14 位 SN 的车），弹出列表供用户手动选择目标车。
-    private func startScan() async {
-        busy = true
-        scanning = true
-        status = "扫描中…"
-        deviceList = []
-        logger.action("开始扫描，只收录名字含 14 位序列号的车辆")
-        defer { busy = false; scanning = false }
-
-        let transport = BleTransport()
-        transport.onLog = { line in
-            AppLogger.shared.core(line)
-        }
-        pendingTransport = transport
-        do {
-            let list = try await transport.scanForDevices(timeout: 12)
-            deviceList = list
-            let connectedCount = list.filter { $0.systemConnected }.count
-            logger.action("扫描完成，发现 \(list.count) 台九号车辆（其中 \(connectedCount) 台已被系统蓝牙连接）")
-            for d in list {
-                logger.info("  \(d.name)  \(d.systemConnected ? "已连接" : "RSSI \(d.rssi)")  原名=\(d.rawName)")
-            }
-            status = list.isEmpty ? "未发现车辆" : "请从列表选择车辆"
-            showDevicePicker = true
-        } catch {
-            status = "扫描失败"
-            logger.error("扫描失败：\(error)")
-        }
-    }
-
-    /// 第二步：用户选中一台设备，连接 → 配对。
-    private func selectDevice(_ device: DiscoveredDevice) async {
-        showDevicePicker = false
-        guard let transport = pendingTransport else {
-            logger.error("传输层已失效，请重新扫描")
-            return
-        }
-        busy = true
-        status = "连接中…"
-        logger.action("选择车辆 \(device.name)，开始连接")
-        defer { busy = false }
-
-        do {
-            let rawName = try await transport.connectToDevice(id: device.id)
-            deviceRawName = rawName
-            connectedTransport = transport
-            logger.info("已连接，蓝牙名 = \(rawName)")
-            let c = makeClient(transport: transport)
-
-            // 已有凭据（之前配对过）：直接恢复会话，免按键；否则走完整配对
-            if let _ = KeychainCredentialStore().load(deviceKey: device.name) {
-                logger.action("已有 \(device.name) 的配对凭据，直接恢复会话")
-                try await c.resumeSession(deviceKey: device.name, deviceName: rawName)
-                sn = device.name
-                client = c
-                status = "已连接"
-                logger.action("会话恢复成功，SN=\(device.name)")
-            } else {
-                let paired = try await c.pair(deviceName: rawName)
-                sn = paired
-                client = c
-                status = "已配对"
-                logger.action("配对成功，SN=\(paired)")
-            }
-            // 载入这台车之前保存的备份（跨启动有效）
-            backup = c.loadBackup(serial: sn)
-            if let b = backup {
-                logger.info("已载入历史备份：\(b.summary)")
-            }
-        } catch {
-            connectedTransport = nil
-            status = "连接失败"
-            logger.error("连接失败：\(error)")
-        }
-    }
-
-    /// 确保拿到一个可用会话。
-    ///
-    /// 关键：配对/恢复成功后车端已进入加密会话，**同一条连接上不能再发 PRE_COMM**
-    /// （车端会忽略或直接断连）。只有连接断了才重新握手。
-    private func ensureSession(_ c: BFGClient) async throws {
-        if let t = connectedTransport, t.hasActiveSession {
-            logger.info("复用当前连接上的加密会话，无需重新握手")
-            return
-        }
-        // 连接已断：先重连再握手，否则 PRE_COMM 必然超时
-        if let t = connectedTransport, !t.isConnected {
-            logger.action("连接已断开，尝试重新连接…")
-            do {
-                try await t.reconnect()
-                logger.action("重连成功，重新建立会话")
-            } catch {
-                logger.error("重连失败：\(error)")
-                throw error
-            }
-        }
-        logger.action("会话不可用，重新建立（PRE_COMM + AUTH）")
-        try await c.resumeSession(deviceKey: sn, deviceName: deviceRawName)
-    }
-
-    private func read() async {
-        busy = true
-        status = "读取中…"
-        logger.action("开始读取电量参数")
-        defer { busy = false }
-
-        do {
-            guard let c = client else {
-                throw BFGError.sessionNotEstablished
-            }
-            try await ensureSession(c)
-            let r = try await c.execute(operation: .readOnly, deviceKey: sn)
-            result = Readout(profile: r.profile, soc: r.soc, capacity: r.capacity, voltage: r.nominalVoltage,
-                             disConfigRaw: r.disConfigRaw, disVoltage: DisVoltageConfig.nominalVoltage(r.disConfigRaw),
-                             diagnostics: r.diagnostics, disSoc: r.disSoc,
-                             remainingMah: r.remainingMah,
-                             capacityRatioMatchesSoc: r.capacityRatioMatchesSoc,
-                             referenceVoltage: r.referenceVoltage,
-                             energyWhStored: r.energyWhStored)
-            status = "读取完成"
-            logger.action("读取完成：SOC=\(r.soc)% 容量=\(r.capacity)mAh 电压=\(r.nominalVoltage)V")
-
-            // 刷新备份显示（execute 内部已自动保存写前快照）
-            backup = c.loadBackup(serial: sn)
-            if let b = backup {
-                logger.action("原车参数已备份：\(b.summary)")
-            } else {
-                logger.error("原车参数不完整，未能保存备份（写入将被拒绝）")
-            }
-
-            // 回填写入选择。
-            //
-            // 电压：**以仪表显示为准**。仪表是用户实际看到的，且 0x92 编码已实证可用；
-            // 计量模块的 Profile 电压码可能配错（实车就出现过仪表 48V、计量 60V）。
-            // 所以这里优先取仪表电压，取不到才退回 Profile。
-            let meterV = DisVoltageConfig.nominalVoltage(r.disConfigRaw)
-            let gaugeV = BfgProfileCatalog.nominalVoltage(r.profile)
-            let authoritative = meterV > 0 ? meterV : gaugeV
-            if authoritative > 0 {
-                selectedVoltage = authoritative
-            }
-            if meterV > 0, gaugeV > 0, meterV != gaugeV {
-                logger.error("电压不一致：仪表=\(meterV)V，计量模块=\(gaugeV)V。按规则以仪表为准，写入目标电压默认设为 \(meterV)V。")
-            }
-
-            // 容量：用 Profile 的配置容量回填（0x1C 是电池实测满容量，可能超出固件表）
-            let configured = BfgProfileCatalog.expectedCore(r.profile)
-            if configured > 0, BfgProfileCatalog.capacities(forVoltage: selectedVoltage).contains(configured) {
-                selectedCapacityMah = configured
-            }
-            logger.info("当前车辆：仪表=\(authoritative)V，计量 Profile=0x\(String(format: "%02X", r.profile))"
-                + "（\(gaugeV)V / 档位\(BfgProfileCatalog.capacityText(configured))），"
-                + "满容量 0x1C=\(r.capacity)mAh（\(BfgProfileCatalog.capacityText(r.capacity))），"
-                + "剩余 0x44=\(r.remainingMah)mAh，SOC=\(r.soc)%")
-            if r.capacityRatioMatchesSoc {
-                logger.info("0x44/0x1C = \(String(format: "%.2f", Double(r.remainingMah) / Double(r.capacity) * 100))%，与 SOC 一致 → 确认 0x1C 是满容量")
-            }
-            if r.capacity > 0, r.referenceVoltage > 0 {
-                logger.info("0x1C × 0xB1 = \(r.energyWhStored ?? 0)Wh（参考电压 \(String(format: "%.2f", r.referenceVoltage))V）")
-                logger.info("如需判定 0x1C 偏小的原因，请在界面填入电池真实容量（如 80000 mAh）")
-            }
-        } catch {
-            status = "读取失败"
-            logger.error("读取失败：\(error)")
-        }
-    }
-
-    /// 按仪表显示的电压校正计量模块，**保持当前容量档不变**。
-    ///
-    /// 只改 Profile 的电压码（低半字节），容量 index（高半字节）原样保留。
-    /// 这样即使容量档不在固件表里（例如车上是 26Ah 而表里没这个组合），
-    /// 也能只把电压纠正过来，不会连带改掉容量。
-    private func correctGaugeVoltage(to voltage: Int) async {
-        guard let c = client, let r = result else { return }
-
-        let index = (r.profile >> 4) & 0x0F
-        let target = BfgProfileCatalog.profile(capacityIndex: index, voltage: voltage)
-        guard target > 0 else {
-            logger.error("无法为 \(voltage)V 构造 Profile（当前 index=\(index)）")
-            status = "校正失败"
-            return
-        }
-        guard target != r.profile else {
-            logger.info("计量模块电压已是 \(voltage)V，无需校正")
-            return
-        }
-
-        let gaugeV = BfgProfileCatalog.nominalVoltage(r.profile)
-        let capText = BfgProfileCatalog.capacityText(BfgProfileCatalog.expectedCore(target))
-        let ok = await confirmDialog(
-            title: "按仪表校正计量模块",
-            message: "计量模块：\(gaugeV)V → \(voltage)V（以仪表为准）\n"
-                + "容量档保持不变：\(capText)\n"
-                + "Profile：0x\(String(format: "%02X", r.profile)) → 0x\(String(format: "%02X", target))\n\n"
-                + "写入前已备份原车参数，可随时恢复。确认校正？")
-        guard ok else {
-            logger.info("用户取消电压校正")
-            return
-        }
-
-        busy = true
-        status = "校正中…"
-        logger.action("按仪表校正计量模块电压：\(gaugeV)V → \(voltage)V，Profile 0x\(String(format: "%02X", r.profile)) → 0x\(String(format: "%02X", target))")
-        defer { busy = false }
-
-        do {
-            try await ensureSession(c)
-            let out = try await c.execute(operation: .writeProfile(UInt8(target)), deviceKey: sn)
-            let after = out.afterProfile >= 0 ? out.afterProfile : out.profile
-            result = Readout(profile: after, soc: out.soc, capacity: out.capacity,
-                             voltage: BfgProfileCatalog.nominalVoltage(after),
-                             disConfigRaw: out.disConfigRaw,
-                             disVoltage: DisVoltageConfig.nominalVoltage(out.disConfigRaw),
-                             disSoc: out.disSoc,
-                             remainingMah: out.remainingMah,
-                             capacityRatioMatchesSoc: out.capacityRatioMatchesSoc,
-                             referenceVoltage: out.referenceVoltage,
-                             energyWhStored: out.energyWhStored)
-            if out.verified {
-                status = "校正完成，核验通过"
-                logger.action("校正成功：计量模块现为 \(BfgProfileCatalog.nominalVoltage(after))V / \(BfgProfileCatalog.capacityText(BfgProfileCatalog.expectedCore(after)))")
-            } else {
-                status = "校正已发送，未通过核验"
-                logger.error("校正未通过核验，实际 Profile=0x\(String(format: "%02X", after))")
-            }
-            backup = c.loadBackup(serial: sn)
-        } catch {
-            status = "校正失败"
-            logger.error("校正失败：\(error)")
-        }
-    }
-
-    /// 当前选择的 profile 字节（不在表里则抛错）。
-    private func targetProfile() throws -> Int {
-        guard let profile = selectedProfileByte else {
-            throw BFGError.invalidArgument(
-                "\(selectedVoltage)V 下没有 \(BfgProfileCatalog.capacityText(selectedCapacityMah)) 这个档位")
-        }
-        return profile
-    }
-
-    /// 写入前二次确认，然后写入 + 回读核验。
-    private func writeBattery() async {
-        let profile: Int
-        do {
-            profile = try targetProfile()
-        } catch {
-            logger.error("参数无效：\(error)")
-            status = "参数无效"
-            return
-        }
-
-        let capacityText = BfgProfileCatalog.capacityText(selectedCapacityMah)
-        let ok = await confirmDialog(
-            title: "确认写入",
-            message: "电压 \(selectedVoltage)V，容量 \(capacityText)\nProfile = 0x\(String(format: "%02X", profile))\n\n写入前已备份原车参数，可随时恢复。\n确认车型与电池配置正确？")
-        guard ok else {
-            logger.info("用户取消写入")
-            return
-        }
-
-        busy = true
-        status = "写入中…"
-        logger.action("准备写入 电压=\(selectedVoltage)V 容量=\(capacityText)Ah Profile=0x\(String(profile, radix: 16))")
-        defer { busy = false }
-
-        do {
-            guard let c = client else {
-                throw BFGError.sessionNotEstablished
-            }
-            try await ensureSession(c)
-            let r = try await c.execute(operation: .writeProfile(UInt8(profile)), deviceKey: sn)
-            result = Readout(profile: r.afterProfile >= 0 ? r.afterProfile : r.profile,
-                             soc: r.soc, capacity: r.capacity, voltage: r.nominalVoltage,
-                             disConfigRaw: r.disConfigRaw,
-                             disVoltage: DisVoltageConfig.nominalVoltage(r.disConfigRaw),
-                             disSoc: r.disSoc,
-                             remainingMah: r.remainingMah,
-                             capacityRatioMatchesSoc: r.capacityRatioMatchesSoc,
-                             referenceVoltage: r.referenceVoltage,
-                             energyWhStored: r.energyWhStored)
-            if r.verified {
-                status = "写入完成，核验通过"
-                logger.action("写入完成，回读核验通过（\(r.verifyReads) 次读取），实际 Profile=0x\(String(r.afterProfile, radix: 16))")
-                if let b = backup {
-                    logger.info("如需回退，可点「恢复原车参数」写回 \(b.summary)")
-                }
-            } else {
-                status = "写入未核验通过"
-                logger.error("写入后核验未通过")
-            }
-        } catch {
-            status = "写入失败"
-            logger.error("写入失败：\(error)")
-        }
-    }
-
-    /// 弹出二次确认对话框（在 MainActor 上）。
-    @MainActor
-    private func confirmDialog(title: String, message: String) async -> Bool {
-        await withCheckedContinuation { cont in
-            let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
-            alert.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in cont.resume(returning: false) })
-            alert.addAction(UIAlertAction(title: "确认写入", style: .destructive) { _ in cont.resume(returning: true) })
-            UIApplication.shared.connectedScenes
-                .compactMap { ($0 as? UIWindowScene)?.keyWindow?.rootViewController }
-                .first?.present(alert, animated: true)
-        }
-    }
-
-    private func exportLog() {
-        let text = logger.exportText()
-        let activityVC = UIActivityViewController(activityItems: [text], applicationActivities: nil)
-        UIApplication.shared.connectedScenes
-            .compactMap { ($0 as? UIWindowScene)?.keyWindow?.rootViewController }
-            .first?.present(activityVC, animated: true)
-        logger.info("已打开日志导出")
     }
 }
 
@@ -800,18 +1152,14 @@ extension View {
     /// 两个 SwiftUI API 版本互斥，这就是为什么要包一层：
     /// - `onChange(of:perform:)`：iOS 14+，但 iOS 17 SDK 起标记 deprecated
     /// - `onChange(of:initial:_:)`：iOS 17.0+，部署目标 16.0 时直接写会编译失败
-    ///
-    /// 按 `#available` 分支，两条路径各自调用对应 SDK 的 API。
     @ViewBuilder
     func onChangeCompat<V: Equatable>(of value: V,
                                       perform action: @escaping (V) -> Void) -> some View {
         if #available(iOS 17.0, *) {
-            // 新 API：闭包收 (旧值, 新值)，这里只要新值
             self.onChange(of: value) { _, newValue in
                 action(newValue)
             }
         } else {
-            // 旧 API：闭包只收新值
             self.onChange(of: value, perform: action)
         }
     }

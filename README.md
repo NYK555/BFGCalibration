@@ -4,7 +4,7 @@
 > 第三方工具，与九号官方无关。请只在自己的车辆或已获授权的车辆上使用。
 
 <p>
-  <img alt="version" src="https://img.shields.io/badge/version-5.0.36-blue">
+  <img alt="version" src="https://img.shields.io/badge/version-5.0.37-blue">
   <img alt="android" src="https://img.shields.io/badge/Android-12%2B-brightgreen">
   <img alt="ios" src="https://img.shields.io/badge/iOS-16%2B-lightgrey">
   <img alt="license" src="https://img.shields.io/badge/license-Apache--2.0-blue">
@@ -106,9 +106,13 @@ Android 和 iOS 的安装包都在里面。
 │   └── App/
 │       ├── project.yml           XcodeGen 工程定义
 │       └── NinebotBFG/           SwiftUI 应用
-│           ├── ContentView.swift 主界面
+│           ├── ContentView.swift 主界面（逐页复刻 Android 的 HTML 原型）
+│           ├── NinebotTheme.swift 主题与组件（色值取自 HTML 的 CSS 变量）
+│           ├── BFGSession.swift  界面状态机 + BLE 编排
 │           ├── BleTransport.swift CoreBluetooth 传输层
 │           └── ...
+├── tools/
+│   └── make_ios_icon.py          由 Android 图标生成 iOS 1024 图标
 │
 ├── docs/
 │   ├── FIX-INTEGRITY-CHECK.md    Android 签名校验问题说明
@@ -208,6 +212,21 @@ iOS 工作流在 GitHub 提供的 macOS runner 上运行，**不需要任何 sec
 ---
 
 ## 版本记录
+
+### 5.0.37
+
+**iOS**
+- 界面按 Android 实际显示的 `bfg-calibration-flow.html` 逐页复刻
+  - 顶部标题栏 + 内容区 + 底部三 tab（首页 / 车辆 / 设置）
+  - 流程页：选择车辆 → 车辆已开机 → 准备配对/连接 → 连接中 →
+    核对车辆信息 → 参数写入 → 写入确认 → 写入并回读 → 二次核对
+  - 色值、圆角、间距取自 HTML 的 CSS 变量，与 Android 一致
+- App 图标改为与 Android 一致的样式（由 `tools/make_ios_icon.py` 生成）
+- 参数写入支持两个位置：计量模块（电压 + 容量）、仪表盘（仅电压，
+  照搬 Android 的四项固件全匹配门槛）
+- 已配对车辆可从钥匙串恢复，冷启动后直接连接
+
+**Android**：本版无功能改动，仅版本号与 iOS 对齐
 
 ### 5.0.36
 
