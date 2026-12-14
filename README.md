@@ -14,7 +14,8 @@
 
 ## 下载
 
-前往 **[Releases](../../releases)** 页面下载。
+前往 **[Releases](../../releases)** 页面下载。两个平台共用同一个 Release，
+Android 和 iOS 的安装包都在里面。
 
 ### Android
 
@@ -113,8 +114,7 @@
 │   ├── FIX-INTEGRITY-CHECK.md    Android 签名校验问题说明
 │   └── ...
 ├── .github/workflows/
-│   ├── android-release.yml       Android CI：构建 + 签名校验 + 发布
-│   └── ios-build.yml             iOS CI：测试 + 构建 + 未签名 ipa
+│   └── build-and-publish.yml     统一 CI：Android APK + iOS ipa → 同一个 Release
 ├── NOTICE.md                     来源与署名
 └── LICENSE                       Apache-2.0
 ```
@@ -171,10 +171,22 @@ xcodebuild build \
 
 ## CI 发布
 
-| 工作流 | 触发 | 产出 |
+只有一个工作流 `build-and-publish.yml`，手动触发。
+
+| Job | 平台 | 产出 |
 | --- | --- | --- |
-| `android-release.yml` | 手动 | 3 个 APK，签名校验通过后发布 Release |
-| `ios-build.yml` | 手动 | 1 个未签名 ipa，跑完单元测试后发布 Release |
+| `android` | ubuntu-latest | 3 个 APK，签名校验通过 |
+| `ios` | macos-15 | 142 个单元测试 + 1 个未签名 ipa |
+| `release` | ubuntu-latest | 汇总两个平台的产物，发布同一个 Release |
+
+两个平台并行构建，最后由 `release` job 统一发布。
+
+**为什么发布要收拢到一个 job**：如果 Android 和 iOS 各自发版，谁后跑谁的
+Release 说明就会覆盖掉另一个平台的内容，assets 也可能被删。所以两个平台只
+上传 artifact，由 `release` 一次性发布。
+
+触发时可指定 `platforms`：`both` / `android` / `ios`。只发单平台时，Release
+里会保留该平台当前已有的产物。
 
 ### Android Secrets
 
