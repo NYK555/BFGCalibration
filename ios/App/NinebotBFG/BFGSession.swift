@@ -124,6 +124,13 @@ final class BFGSession: ObservableObject {
     @Published private(set) var scanModule = ""
     @Published private(set) var scanReplies = 0
     @Published private(set) var scanTimeouts = 0
+    /// 扫描进度 0…1，用于进度页显示。
+    @Published private(set) var scanProgress: Double = 0
+    /// 取消标志。扫描循环在后台任务里反复读它，不能用 @MainActor 属性，
+    /// 否则每次读都要切 actor，既慢又容易和主线程互相等待。
+    let scanCancelledFlag = CancellationFlag()
+    /// 寄存器扫描任务（与设备扫描的 scanTask 区分）。
+    private var registerScanTask: Task<Void, Never>?
 
     // 备份
     @Published private(set) var firstBackup = "尚未建立"
@@ -731,15 +738,84 @@ final class BFGSession: ObservableObject {
 
     // MARK: - 寄存器只读扫描
 
-    /// iOS 端目前不做整片 0x00–0xFF 扫描（耗时数分钟且真车未验证），
-    /// 这里如实给出结论，不伪造「扫描完成」。
-    func scanRegisters(_ module: String) {
-        scanModule = module
-        go(.scanResult)
+    /// 整片只读扫描（0x00–0xFF），只发读取命令，不发送任何写入。
+    ///
+    /// 与 Android `requestRegisterScan()` 同语义：单地址超时 650ms 记一次超时并继续，
+    /// 每 16 个地址刷新一次进度，可随时取消。
+    func scanRegisters(_ moduleName: String) {
+        guard let c = client else {
+            scanModule = moduleName
+            scanReplies = 0
+            scanTimeouts = 0
+            go(.scanResult)
+            errorMessage = "请先连接车辆，再开始只读扫描。"
+            return
+        }
+
+        let module: UInt8 = moduleName == "仪表盘" ? RegisterReadPlan.dashboard : RegisterReadPlan.meter
+        scanModule = moduleName
         scanReplies = 0
         scanTimeouts = 0
-        errorMessage = "iOS 版暂不提供整片寄存器只读扫描。请使用「导出最近一次诊断」查看已读取的寄存器。"
-        logger.info("用户请求扫描 \(module) 寄存器，iOS 版暂不支持")
+        scanProgress = 0
+        errorMessage = ""
+        scanCancelledFlag.reset()
+        go(.scanProgress)
+        registerScanTask?.cancel()
+
+        registerScanTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.ensureSession(c)
+                let result = try await c.scanRegisters(
+                    module: module,
+                    onProgress: { done, total in
+                        Task { @MainActor [weak self] in
+                            self?.scanProgress = total > 0 ? Double(done) / Double(total) : 0
+                        }
+                    },
+                    shouldCancel: { [weak self] in
+                        self?.scanCancelledFlag.isSet ?? false
+                    }
+                )
+
+                self.scanReplies = result.replies
+                self.scanTimeouts = result.timeouts
+                self.scanModule = result.moduleName
+                self.errorMessage = ""
+                if result.cancelled {
+                    // 用户已经从进度页回了设置页，这里只记日志，不再抢回界面。
+                    self.logger.action("只读扫描已取消：\(result.moduleName) 收到 \(result.replies) 个响应")
+                } else {
+                    self.logger.action("只读扫描完成：\(result.moduleName) 收到 \(result.replies) 个响应，\(result.timeouts) 个地址未回复")
+                    // 把每个有响应的地址写进日志，便于用户导出后离线分析。
+                    for (addr, value) in result.values.sorted(by: { $0.key < $1.key }) {
+                        self.logger.info("  \(result.moduleName) 0x\(String(format: "%02X", addr)) = 0x\(String(format: "%04X", value))")
+                    }
+                    self.go(.scanResult)
+                }
+            } catch {
+                if self.scanCancelledFlag.isSet {
+                    // 取消会让正在等待的读取抛错，这不是故障，静默收尾。
+                    self.logger.action("只读扫描已取消")
+                    return
+                }
+                self.errorMessage = "扫描未完成：\(Self.describe(error))"
+                self.logger.error("只读扫描失败：\(error)")
+                self.go(.scanResult)
+            }
+        }
+    }
+
+    /// 取消正在进行的只读扫描。
+    ///
+    /// 只是置标志：扫描循环每读一个地址检查一次，最迟在下一个 650ms 超时后退出。
+    /// 立即回到设置页，避免界面卡在进度页看不出响应。
+    func cancelScan() {
+        scanCancelledFlag.set()
+        registerScanTask?.cancel()
+        logger.action("用户取消只读扫描")
+        errorMessage = ""
+        go(.settings)
     }
 
     // MARK: - 其它动作
@@ -774,6 +850,35 @@ final class BFGSession: ObservableObject {
 
     // 共享面板需要拿到 keyWindow，集中放一处。
     private let shareService = ShareService()
+}
+
+// MARK: - 取消标志
+
+/// 线程安全的布尔开关。
+///
+/// 只读扫描的循环跑在后台任务里，每读一个地址都要问一次「要不要停」。
+/// 用 `@MainActor` 属性会让每次读都切回主线程，所以这里用锁保护一个普通 Bool。
+final class CancellationFlag {
+    private let lock = NSLock()
+    private var value = false
+
+    var isSet: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func set() {
+        lock.lock()
+        value = true
+        lock.unlock()
+    }
+
+    func reset() {
+        lock.lock()
+        value = false
+        lock.unlock()
+    }
 }
 
 // MARK: - 分享面板

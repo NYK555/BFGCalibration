@@ -585,6 +585,85 @@ public final class BFGClient {
         return Double(remainingMah) / Double(fullMah) * 100.0
     }
 
+    // MARK: - 寄存器只读扫描
+
+    /// 整片只读扫描的结果（对应 Android 的 `REGISTER_SCAN`）。
+    public struct RegisterScanResult {
+        /// 被扫描的模块：`RegisterReadPlan.dashboard` 或 `.meter`。
+        public var module: UInt8 = 0
+        /// 有响应的地址数量。
+        public var replies: Int = 0
+        /// 超时未回复的地址数量。
+        public var timeouts: Int = 0
+        /// 地址 → 原始值（只记录有响应的）。
+        public var values: [UInt8: Int] = [:]
+        /// 是否被用户取消。
+        public var cancelled = false
+
+        /// 界面用的模块名。
+        public var moduleName: String {
+            module == RegisterReadPlan.dashboard ? "仪表盘" : "计量模块"
+        }
+    }
+
+    /// 逐地址只读扫描 `module` 的 0x00–0xFF，只发读取命令，不发送任何写入。
+    ///
+    /// 与 Android `requestRegisterScan()` 一致：
+    /// - 每个地址按 `RegisterReadPlan.length` 决定读 1 或 2 字节
+    /// - 单地址超时 650ms，超时记一次 timeouts 并继续
+    /// - 每 16 个地址回调一次进度
+    ///
+    /// - Parameters:
+    ///   - module: `RegisterReadPlan.dashboard` / `.meter`
+    ///   - onProgress: 进度回调（已完成的地址数 / 256），在主线程之外调用，UI 侧自行切主线程
+    ///   - shouldCancel: 返回 true 时尽快中止
+    ///   - timeoutSeconds: 单地址超时，默认 650ms（与 Android 一致）；测试可调小
+    ///   - interReadDelaySeconds: 相邻两次读取的间隔，默认 50ms（与 Android 一致）
+    public func scanRegisters(module: UInt8,
+                              onProgress: ((Int, Int) -> Void)? = nil,
+                              shouldCancel: () -> Bool = { false },
+                              timeoutSeconds: TimeInterval = 0.65,
+                              interReadDelaySeconds: TimeInterval = 0.05) async throws -> RegisterScanResult {
+        guard RegisterReadPlan.supports(module) else {
+            throw BFGError.invalidArgument("不支持的扫描模块 0x\(String(module, radix: 16))")
+        }
+        var out = RegisterScanResult(module: module)
+        diag.log("开始只读扫描 \(out.moduleName) 模块 0x00–0xFF（仅读取）")
+
+        var index = Int(RegisterReadPlan.first)
+        let last = Int(RegisterReadPlan.last)
+        while index <= last {
+            if shouldCancel() {
+                out.cancelled = true
+                diag.log("只读扫描已取消，已完成 \(out.replies) 个响应")
+                return out
+            }
+            let idx = UInt8(index)
+            let len = RegisterReadPlan.length(module: module, index: idx)
+            if index % 16 == 0 {
+                onProgress?(index, last + 1)
+                diag.log("正在只读扫描 \(out.moduleName)：\(index)/\(last + 1)")
+            }
+            do {
+                let value = try await readRegister(dst: module, index: idx,
+                                                   dataLen: len, timeoutSeconds: timeoutSeconds)
+                out.replies += 1
+                out.values[idx] = value
+            } catch {
+                // 单个地址超时是正常现象：模块不一定在整片地址空间都有寄存器。
+                out.timeouts += 1
+            }
+            index += 1
+            // 与 Android 的 50ms 间隔保持一致，给车端留出处理时间。
+            if interReadDelaySeconds > 0 {
+                try? await Task.sleep(nanoseconds: UInt64(interReadDelaySeconds * 1_000_000_000))
+            }
+        }
+        onProgress?(last + 1, last + 1)
+        diag.log("只读扫描完成：\(out.moduleName)，\(out.replies) 个地址有响应，\(out.timeouts) 个超时")
+        return out
+    }
+
     // MARK: - 备份 / 恢复
 
     /// 读取指定车的原车参数备份。

@@ -2,6 +2,7 @@
 
 > 九号电摩电量参数校准工具 · Android + iOS
 > 第三方工具，与九号官方无关。请只在自己的车辆或已获授权的车辆上使用。
+> 适用于铅酸换锂电后、未更换计量模块的车型；如一并更换计量模块则不可用。
 
 <p>
   <img alt="version" src="https://img.shields.io/badge/version-5.0.37-blue">
@@ -69,6 +70,7 @@ Android 和 iOS 的安装包都在里面。
 | **诊断导出** | 连接过程与回包可导出为 TXT，敏感信息自动脱敏 |
 | **车辆备份** | 写参数前自动备份原值，支持回滚 |
 | **容量基准分析** | 检测电压基准失配，解释续航偏差来源 |
+| **寄存器只读扫描** | 逐地址扫描 0x00–0xFF，只读取不写入，结果可导出 |
 
 ---
 
@@ -173,42 +175,6 @@ xcodebuild build \
 
 ---
 
-## CI 发布
-
-只有一个工作流 `build-and-publish.yml`，手动触发。
-
-| Job | 平台 | 产出 |
-| --- | --- | --- |
-| `android` | ubuntu-latest | 3 个 APK，签名校验通过 |
-| `ios` | macos-15 | 142 个单元测试 + 1 个未签名 ipa |
-| `release` | ubuntu-latest | 汇总两个平台的产物，发布同一个 Release |
-
-两个平台并行构建，最后由 `release` job 统一发布。
-
-**为什么发布要收拢到一个 job**：如果 Android 和 iOS 各自发版，谁后跑谁的
-Release 说明就会覆盖掉另一个平台的内容，assets 也可能被删。所以两个平台只
-上传 artifact，由 `release` 一次性发布。
-
-触发时可指定 `platforms`：`both` / `android` / `ios`。只发单平台时，Release
-里会保留该平台当前已有的产物。
-
-### Android Secrets
-
-| Secret | 说明 |
-| --- | --- |
-| `RELEASE_KEYSTORE_BASE64` | keystore 文件的 base64 |
-| `RELEASE_STORE_PASSWORD` | keystore 口令 |
-| `RELEASE_KEY_ALIAS` | 密钥别名 |
-| `RELEASE_KEY_PASSWORD` | 密钥口令 |
-
-流程：构建 → 比对 `apksigner` 实际证书摘要与运行时白名单 → 上传 Release。
-签名不一致时构建直接失败。
-
-### iOS 说明
-
-iOS 工作流在 GitHub 提供的 macOS runner 上运行，**不需要任何 secret**。
-产出的 ipa 是未签名的，因为签名需要 Apple 开发者证书，不能放进公开仓库的 CI。
-
 ---
 
 ## 版本记录
@@ -224,6 +190,8 @@ iOS 工作流在 GitHub 提供的 macOS runner 上运行，**不需要任何 sec
 - App 图标改为与 Android 一致的样式（由 `tools/make_ios_icon.py` 生成）
 - 参数写入支持两个位置：计量模块（电压 + 容量）、仪表盘（仅电压，
   照搬 Android 的四项固件全匹配门槛）
+- 支持寄存器只读扫描（0x00–0xFF，仪表盘 / 计量模块），只发读命令、
+  每 16 个地址刷新进度、可随时取消，结果可导出
 - 已配对车辆可从钥匙串恢复，冷启动后直接连接
 
 **Android**：本版无功能改动，仅版本号与 iOS 对齐

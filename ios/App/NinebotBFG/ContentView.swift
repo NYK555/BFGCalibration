@@ -360,19 +360,28 @@ struct ContentView: View {
             NBCard {
                 VStack(alignment: .leading, spacing: 0) {
                     NBSectionHead(title: "寄存器只读扫描", note: nil)
-                    Text("Android 版可扫描 0x00–0xFF 并记录响应。iOS 版暂不提供该功能，避免在未验证的真车路径上发起大量读取。")
+                    Text("逐地址读取 0x00–0xFF 并记录响应，只发送读取命令，不发送任何写入。整片扫描可能耗时数分钟，请保持车辆开机并靠近手机，随时可以取消。")
                         .font(.system(size: 12))
                         .foregroundColor(NBTheme.muted)
                         .fixedSize(horizontal: false, vertical: true)
 
-                    NBSecondaryButton(title: "扫描仪表盘寄存器", enabled: false) {
+                    NBSecondaryButton(title: "扫描仪表盘寄存器",
+                                      enabled: session.connected) {
                         session.scanRegisters("仪表盘")
                     }
                     .padding(.top, 12)
-                    NBSecondaryButton(title: "扫描计量模块寄存器", enabled: false) {
+                    NBSecondaryButton(title: "扫描计量模块寄存器",
+                                      enabled: session.connected) {
                         session.scanRegisters("计量模块")
                     }
                     .padding(.top, 10)
+
+                    if !session.connected {
+                        Text("请先连接车辆，连接后才能开始扫描。")
+                            .font(.system(size: 12))
+                            .foregroundColor(NBTheme.warning)
+                            .padding(.top, 10)
+                    }
                 }
             }
             .padding(.top, 18)
@@ -839,32 +848,62 @@ struct ContentView: View {
                     .padding(.bottom, 20)
             } else {
                 ZStack {
-                    Circle().fill(NBTheme.successBg).frame(width: 70, height: 70)
-                    Image(systemName: "checkmark.circle")
+                    Circle()
+                        .fill(session.errorMessage.isEmpty ? NBTheme.successBg : NBTheme.warningBg)
+                        .frame(width: 70, height: 70)
+                    Image(systemName: session.errorMessage.isEmpty
+                          ? "checkmark.circle" : "exclamationmark.triangle")
                         .font(.system(size: 28))
-                        .foregroundColor(NBTheme.success)
+                        .foregroundColor(session.errorMessage.isEmpty ? NBTheme.success : NBTheme.warning)
                 }
                 .padding(.top, 12)
                 .padding(.bottom, 18)
             }
 
             VStack(spacing: 7) {
-                Text(progress ? "正在连接车辆并读取寄存器"
+                Text(progress ? "正在只读扫描 \(session.scanModule)"
                               : (session.errorMessage.isEmpty ? "只读扫描完成" : "扫描未完成"))
                     .font(.system(size: 22, weight: .medium))
                     .foregroundColor(NBTheme.text)
-                Text(progress
-                     ? "仅发送读取命令。请保持车辆开机并靠近手机。"
-                     : session.errorMessage)
-                    .font(.system(size: 13))
-                    .foregroundColor(NBTheme.muted)
                     .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
+
+                if progress {
+                    Text("\(Int(session.scanProgress * 100))% · 仅发送读取命令，请保持车辆开机并靠近手机。")
+                        .font(.system(size: 13))
+                        .foregroundColor(NBTheme.muted)
+                        .multilineTextAlignment(.center)
+                } else {
+                    Text(session.errorMessage.isEmpty
+                         ? "收到 \(session.scanReplies) 个寄存器响应，\(session.scanTimeouts) 个地址未回复。请导出本次日志留存。"
+                         : session.errorMessage)
+                        .font(.system(size: 13))
+                        .foregroundColor(NBTheme.muted)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            if progress {
+                // 进度条比旋转圈更能说明「扫到哪了」。
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(NBTheme.line).frame(height: 8)
+                        Capsule()
+                            .fill(NBTheme.accent)
+                            .frame(width: max(8, geo.size.width * session.scanProgress), height: 8)
+                    }
+                }
+                .frame(height: 8)
+                .padding(.top, 18)
             }
 
             NBSection {
                 NBPrimaryButton(title: progress ? "取消扫描" : "导出扫描日志") {
-                    progress ? session.cancelOperation() : session.exportDiagnostic()
+                    if progress {
+                        session.cancelScan()
+                    } else {
+                        session.exportDiagnostic()
+                    }
                 }
                 if !progress {
                     NBSecondaryButton(title: "返回设置") {
