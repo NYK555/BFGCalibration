@@ -1,0 +1,66 @@
+name: NinebotBFG
+options:
+  bundleIdPrefix: com.bfgtools
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+  xcodeVersion: "16.0"
+  groupSortPosition: top
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    # 与 Android 端版本号保持一致
+    MARKETING_VERSION: "5.0.36"
+    CURRENT_PROJECT_VERSION: "536"
+    GENERATE_INFOPLIST_FILE: false
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+    SWIFT_STRICT_CONCURRENCY: minimal
+  configs:
+    Debug:
+      SWIFT_OPTIMIZATION_LEVEL: "-Onone"
+      SWIFT_ACTIVE_COMPILATION_CONDITIONS: DEBUG
+      ONLY_ACTIVE_ARCH: YES
+    Release:
+      SWIFT_OPTIMIZATION_LEVEL: "-O"
+      SWIFT_COMPILATION_MODE: wholemodule
+      VALIDATE_PRODUCT: YES
+
+targets:
+  NinebotBFG:
+    type: application
+    platform: iOS
+    sources:
+      - path: App/NinebotBFG
+    settings:
+      base:
+        INFOPLIST_FILE: App/NinebotBFG/Info.plist
+        PRODUCT_BUNDLE_IDENTIFIER: com.bfgtools.calibration.ios
+        PRODUCT_NAME: NinebotBFG
+        TARGETED_DEVICE_FAMILY: "1,2"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS: YES
+        CODE_SIGN_STYLE: Automatic
+        # CI 产出未签名 ipa；本地用 Xcode 打开时请改成 Automatic 并在
+        # Signing & Capabilities 里选自己的 Team，或直接改此处为 YES。
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGN_IDENTITY: ""
+        DEVELOPMENT_TEAM: ""
+    dependencies:
+      - package: NinebotBFG
+        product: BFGCore
+
+schemes:
+  NinebotBFG:
+    build:
+      targets:
+        NinebotBFG: all
+    run:
+      config: Debug
+    archive:
+      config: Release
+
+packages:
+  NinebotBFG:
+    path: ..

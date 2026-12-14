@@ -44,6 +44,17 @@ BlacksBlackBox.png
 # Historical one-off excludes
 app/release/
 
-# 本地提交信息临时文件
+# 鏈湴鎻愪氦淇℃伅涓存椂鏂囦欢
 commitmsg.txt
 msg*.txt
+
+# iOS / Xcode generated output
+ios/.build/
+ios/App/NinebotBFG.xcodeproj/
+ios/App/build/
+ios/App/*.xcworkspace/
+ios/App/Payload/
+ios/App/*.ipa
+xcuserdata/
+DerivedData/
+*.xcuserstate

@@ -1,42 +1,73 @@
 # BFG 电量校准
 
-> 九号电摩电量参数校准工具（Android）
+> 九号电摩电量参数校准工具 · Android + iOS
 > 第三方工具，与九号官方无关。请只在自己的车辆或已获授权的车辆上使用。
 
 <p>
   <img alt="version" src="https://img.shields.io/badge/version-5.0.36-blue">
   <img alt="android" src="https://img.shields.io/badge/Android-12%2B-brightgreen">
-  <img alt="license" src="https://img.shields.io/badge/license-Apache--2.0-lightgrey">
+  <img alt="ios" src="https://img.shields.io/badge/iOS-16%2B-lightgrey">
+  <img alt="license" src="https://img.shields.io/badge/license-Apache--2.0-blue">
 </p>
 
 ---
 
 ## 下载
 
-前往 **[Releases](../../releases/latest)** 页面下载最新版本。
+前往 **[Releases](../../releases)** 页面下载。
+
+### Android
 
 | 安装包 | 适用设备 | 说明 |
 | --- | --- | --- |
-| `universal-release.apk` | 全部设备 | **推荐**，通用包 |
-| `arm64-v8a-release.apk` | 64 位 ARM | 体积略小 |
-| `armeabi-v7a-release.apk` | 32 位 ARM | 老旧机型 |
-
-**安装要求**
+| `BFGCalibration_*_universal-release.apk` | 全部设备 | **推荐**，通用包 |
+| `BFGCalibration_*_arm64-v8a-release.apk` | 64 位 ARM | 体积略小 |
+| `BFGCalibration_*_armeabi-v7a-release.apk` | 32 位 ARM | 老旧机型 |
 
 - Android 12（API 31）及以上
 - 首次安装需允许「安装未知来源应用」
 - 若已安装其他来源的同名应用，**请先卸载再安装**（签名不同无法覆盖）
 
+### iOS
+
+| 文件 | 说明 |
+| --- | --- |
+| `BFGCalibration_*_ios_unsigned.ipa` | **未签名**，需自行签名后安装 |
+
+未签名 ipa 不能直接安装，三种方式任选：
+
+**方式一：AltStore / SideStore**（免费，需 Apple ID，7 天重签一次）
+
+1. 在电脑上安装 [AltStore](https://altstore.io/)，把 iPhone 连上
+2. 把 ipa 传到手机，用 AltStore 打开并签名
+3. 首次安装后在「设置 → 通用 → VPN与设备管理」里信任描述文件
+
+**方式二：自己的开发者证书**（推荐长期使用）
+
+```bash
+# 用 Xcode 打开 ios/App/NinebotBFG.xcodeproj
+# 在 Signing & Capabilities 里选择自己的 Team
+# Product → Archive → Distribute App → Ad Hoc
+```
+
+**方式三：Apple Developer Program 企业证书**（需付费账号，可长期使用）
+
+- iOS 16.0 及以上
+- 首次启动需允许蓝牙权限
+
 ---
 
 ## 主要功能
 
-- **车辆信息读取** — 蓝牙连接后核对序列号与车型
-- **电量参数校准** — 读取、修改并写入电池容量参数
-- **写前风控** — 写入前二次确认，写入后自动回读校验
-- **配对凭证** — 密钥保存在系统安全存储，不上传
-- **诊断导出** — 连接过程与回包可导出为 TXT，敏感信息自动脱敏
-- **车辆备份** — 写参数前自动备份原值，支持回滚
+| 功能 | 说明 |
+| --- | --- |
+| **车辆信息读取** | 蓝牙连接后核对序列号与车型 |
+| **电量参数校准** | 读取、修改并写入电池容量参数 |
+| **写前风控** | 写入前二次确认，写入后自动回读校验 |
+| **配对凭证** | 密钥保存在系统安全存储，不上传 |
+| **诊断导出** | 连接过程与回包可导出为 TXT，敏感信息自动脱敏 |
+| **车辆备份** | 写参数前自动备份原值，支持回滚 |
+| **容量基准分析** | 检测电压基准失配，解释续航偏差来源 |
 
 ---
 
@@ -52,51 +83,100 @@
 
 ---
 
-## 目录结构
+## 项目结构
 
 ```
 .
-├── app/                        应用代码：界面、蓝牙通信、写入逻辑
+├── app/                          Android 应用（Kotlin/Java）
 │   └── src/main/assets/
 │       └── bfg-calibration-flow.html   主要界面文件
-├── Bcore/                      BlackBox 虚拟环境（JNI / Dobby hook）
-├── black-reflection/           反射加速
-├── compiler/                   注解处理器
-├── blackbox-gallery-stub/      图库占位模块
+├── Bcore/                        Android 虚拟环境（JNI / Dobby hook）
+├── black-reflection/             反射加速
+├── compiler/                     注解处理器
+├── blackbox-gallery-stub/        图库占位模块
+│
+├── ios/                          iOS 工程
+│   ├── Package.swift             Swift Package 定义
+│   ├── Sources/
+│   │   ├── BFGCore/              核心库：协议、加密、策略（25 个文件）
+│   │   ├── BFGSimulator/         模拟器，用于测试
+│   │   └── bfgdemo/              命令行 demo
+│   ├── Tests/BFGCoreTests/       单元测试（11 个文件）
+│   └── App/
+│       ├── project.yml           XcodeGen 工程定义
+│       └── NinebotBFG/           SwiftUI 应用
+│           ├── ContentView.swift 主界面
+│           ├── BleTransport.swift CoreBluetooth 传输层
+│           └── ...
+│
 ├── docs/
-│   ├── FIX-INTEGRITY-CHECK.md  签名校验问题说明
-│   ├── PUBLISH_TO_GITHUB.md    发布流程
-│   └── UPSTREAM_HISTORY.md     上游来源
-├── .github/workflows/          CI：构建 + 签名校验 + 发布
-├── NOTICE.md                   来源与署名
-└── LICENSE                     Apache-2.0
+│   ├── FIX-INTEGRITY-CHECK.md    Android 签名校验问题说明
+│   └── ...
+├── .github/workflows/
+│   ├── android-release.yml       Android CI：构建 + 签名校验 + 发布
+│   └── ios-build.yml             iOS CI：测试 + 构建 + 未签名 ipa
+├── NOTICE.md                     来源与署名
+└── LICENSE                       Apache-2.0
 ```
 
 ---
 
 ## 自行构建
 
-**环境要求**：JDK 21、Android SDK 35、NDK `29.0.13846066`
+### Android
+
+**环境**：JDK 21、Android SDK 35、NDK `29.0.13846066`
 
 ```bash
-# 1. 准备签名配置
 cp release-signing.properties.example release-signing.properties
-# 编辑该文件，填入自己的 keystore 路径、口令和别名
-
-# 2. 构建
+# 编辑，填入自己的 keystore 路径、口令、别名
 ./gradlew :app:assembleRelease
 ```
 
-产物位于 `app/build/outputs/apk/release/`。
+产物：`app/build/outputs/apk/release/`
 
-> 运行时签名白名单由构建脚本从 keystore 自动读取并注入，无需手动修改代码。
-> 未配置 keystore 时构建会直接失败，避免产出无法启动的包。
+> 运行时签名白名单由构建脚本从 keystore 自动读取并注入，无需手改代码。
+> 未配置 keystore 时构建直接失败，避免产出无法启动的包。
+
+### iOS
+
+**环境**：macOS、Xcode 15+、XcodeGen
+
+```bash
+cd ios
+swift test                          # 跑核心层单元测试
+
+cd App
+xcodegen generate                   # 生成 NinebotBFG.xcodeproj
+open NinebotBFG.xcodeproj
+```
+
+在 Xcode 里选择自己的 Team 后即可真机运行。
+
+命令行构建未签名 ipa：
+
+```bash
+cd ios/App
+xcodebuild build \
+  -project NinebotBFG.xcodeproj \
+  -scheme NinebotBFG \
+  -configuration Release \
+  -sdk iphoneos \
+  -destination 'generic/platform=iOS' \
+  -derivedDataPath build \
+  CODE_SIGNING_ALLOWED=NO
+```
 
 ---
 
 ## CI 发布
 
-`.github/workflows/android-release.yml` 为手动触发，需要以下仓库 Secrets：
+| 工作流 | 触发 | 产出 |
+| --- | --- | --- |
+| `android-release.yml` | 手动 | 3 个 APK，签名校验通过后发布 Release |
+| `ios-build.yml` | 手动 | 1 个未签名 ipa，跑完单元测试后发布 Release |
+
+### Android Secrets
 
 | Secret | 说明 |
 | --- | --- |
@@ -105,8 +185,13 @@ cp release-signing.properties.example release-signing.properties
 | `RELEASE_KEY_ALIAS` | 密钥别名 |
 | `RELEASE_KEY_PASSWORD` | 密钥口令 |
 
-流程：构建 → 比对 `apksigner` 实际证书摘要与运行时白名单 → 上传 GitHub Release。
+流程：构建 → 比对 `apksigner` 实际证书摘要与运行时白名单 → 上传 Release。
 签名不一致时构建直接失败。
+
+### iOS 说明
+
+iOS 工作流在 GitHub 提供的 macOS runner 上运行，**不需要任何 secret**。
+产出的 ipa 是未签名的，因为签名需要 Apple 开发者证书，不能放进公开仓库的 CI。
 
 ---
 
@@ -114,10 +199,18 @@ cp release-signing.properties.example release-signing.properties
 
 ### 5.0.36
 
-- **修复**：正式发布包启动即弹「安装包完整性校验失败」的问题
-  - 原因：运行时白名单硬编码了旧证书摘要，与 CI 实际签名不一致
+**Android**
+- 修复正式发布包启动即弹「安装包完整性校验失败」
+  - 原因：运行时白名单硬编码旧证书摘要，与 CI 实际签名不一致
   - 修复：白名单改为构建期从 release keystore 实时读取并注入
-- **加固**：CI 增加签名一致性强制校验，不一致则构建失败
+- CI 增加签名一致性强制校验
+
+**iOS**
+- 首次发布
+- 核心层与 Android 共用协议实现，覆盖扫描、配对、读取、写入、回读、备份
+- 修复 `NavigationView` → `NavigationStack`（避免 iPad 分栏错乱）
+- 修复 `onChange` 废弃写法
+- 补充 `NSBluetoothAlwaysUsageDescription` 等隐私权限声明
 
 ### 5.0.35
 
