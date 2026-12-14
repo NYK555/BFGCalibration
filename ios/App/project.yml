@@ -30,11 +30,16 @@ targets:
   NinebotBFG:
     type: application
     platform: iOS
+    # project.yml 位于 ios/App/，源码目录是它旁边的 NinebotBFG/。
+    # 不要写成 App/NinebotBFG —— 那会被解析成 ios/App/App/NinebotBFG。
     sources:
-      - path: App/NinebotBFG
+      - path: NinebotBFG
+        excludes:
+          # 由 INFOPLIST_FILE 单独处理，不作为资源打包
+          - Info.plist
     settings:
       base:
-        INFOPLIST_FILE: App/NinebotBFG/Info.plist
+        INFOPLIST_FILE: NinebotBFG/Info.plist
         PRODUCT_BUNDLE_IDENTIFIER: com.bfgtools.calibration.ios
         PRODUCT_NAME: NinebotBFG
         TARGETED_DEVICE_FAMILY: "1,2"
