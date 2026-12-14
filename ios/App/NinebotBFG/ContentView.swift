@@ -284,7 +284,7 @@ struct ContentView: View {
                 Text("48V").tag(48)
             }
             .pickerStyle(.segmented)
-            .onChange(of: selectedVoltage) { _, _ in
+            .onChangeCompat(of: selectedVoltage) { _ in
                 let opts = capacityChoices
                 if let first = opts.first {
                     selectedCapacityMah = first.capacity
@@ -368,7 +368,7 @@ struct ContentView: View {
                 }
                 .frame(height: 140)
                 .background(Color(.systemGray6))
-                .onChange(of: logger.snapshot.count) { _, _ in
+                .onChangeCompat(of: logger.snapshot.count) { _ in
                     if let last = logger.snapshot.last {
                         proxy.scrollTo(last.id, anchor: .bottom)
                     }
@@ -789,5 +789,30 @@ struct ContentView: View {
             .compactMap { ($0 as? UIWindowScene)?.keyWindow?.rootViewController }
             .first?.present(activityVC, animated: true)
         logger.info("已打开日志导出")
+    }
+}
+
+// MARK: - onChange 兼容
+
+extension View {
+    /// iOS 16 兼容的 onChange：只把**新值**回调出去。
+    ///
+    /// 两个 SwiftUI API 版本互斥，这就是为什么要包一层：
+    /// - `onChange(of:perform:)`：iOS 14+，但 iOS 17 SDK 起标记 deprecated
+    /// - `onChange(of:initial:_:)`：iOS 17.0+，部署目标 16.0 时直接写会编译失败
+    ///
+    /// 按 `#available` 分支，两条路径各自调用对应 SDK 的 API。
+    @ViewBuilder
+    func onChangeCompat<V: Equatable>(of value: V,
+                                      perform action: @escaping (V) -> Void) -> some View {
+        if #available(iOS 17.0, *) {
+            // 新 API：闭包收 (旧值, 新值)，这里只要新值
+            self.onChange(of: value) { _, newValue in
+                action(newValue)
+            }
+        } else {
+            // 旧 API：闭包只收新值
+            self.onChange(of: value, perform: action)
+        }
     }
 }
