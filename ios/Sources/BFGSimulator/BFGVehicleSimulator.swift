@@ -26,7 +26,21 @@ public final class BFGVehicleSimulator {
     // MARK: - 车辆寄存器
     public var profile: UInt8
     public var soc: UInt8
+    /// 0x1C 满容量（主寄存器，常规读取用）。
     public var capacity: UInt16
+
+    /// 扫描专用容量值。为 nil 时回落到 `capacity`（正常车：镜像与主容量一致）。
+    ///
+    /// 兼容扫描会读 0x0E / 0x0F / 0x1A / 0x1C / 0x1E 五个地址各 3 次。
+    /// 真实故障车上这些地址可能读到 0、读到别的值、或者干脆无应答，
+    /// 这里开放出来才能在模拟器里复现「常规读异常但扫描可恢复」等场景。
+    public var scanCapacity0E: UInt16?
+    public var scanCapacity0F: UInt16?
+    public var scanCapacity1A: UInt16?
+    public var scanCapacity1C: UInt16?
+    public var scanCapacity1E: UInt16?
+    /// 无应答的寄存器集合（模拟该地址不存在）。
+    public var silentRegisters: Set<UInt8> = []
     public var disConfigRaw: UInt8
     public var disEnergyWh: UInt16
     public var disRemainingMah: UInt16
@@ -41,15 +55,19 @@ public final class BFGVehicleSimulator {
 
     public private(set) var log: [String] = []
 
-    public init(name: String = "NB1234567890AB", serial: String? = nil) {
+    public init(name: String = "JB1234567890AB", serial: String? = nil) {
         self.name = name
         self.serial = serial ?? name
         self.enc = Encryption2(bluetoothName: name)
 
-        // 默认值：profile 0x12 → 60V / 10500mAh，内部自洽
-        self.profile = 0x12
+        // 默认值：profile 0x11 → 60V / 10500mAh，与仪表 0x52(60V) 自洽。
+        //
+        // Profile 编码：高 4 位 = 容量 index，低 4 位 = 电压码（0=72V,1=60V,2=48V）。
+        // 0x11 = index 1（10500mAh）+ 电压码 1（60V）。
+        // 用 0x12 会是 48V，与 disConfigRaw 0x52(60V) 矛盾，等于伪造「电压档配错」。
+        self.profile = 0x11
         self.soc = 85
-        self.capacity = UInt16(BfgProfileCatalog.expectedCore(0x12))
+        self.capacity = UInt16(BfgProfileCatalog.expectedCore(0x11))
         self.disConfigRaw = 0x52  // 60V
         self.disEnergyWh = 720
         // 剩余容量必须与 SOC 自洽：0x44/0x1C 应等于 SOC（85%）
@@ -168,11 +186,22 @@ public final class BFGVehicleSimulator {
         let index = plain[6]
         let dataLen = Int(plain[7])
 
+        if silentRegisters.contains(index) {
+            log.append("车辆：寄存器 0x\(String(index, radix: 16)) 无应答")
+            return nil
+        }
+
         var payload: UInt16
         switch (dst, index) {
         case (NinebotFrame.Port.bfg, 0x00): payload = UInt16(profile)
         case (NinebotFrame.Port.bfg, 0x02): payload = UInt16(soc)
-        case (NinebotFrame.Port.bfg, 0x1C): payload = capacity
+        // 容量兼容扫描的 5 个地址（对齐 Android CapacityCompatibilityResolver.REGISTERS）。
+        // 0x1C 是满容量主寄存器；其余是镜像，正常车上与 0x1C 一致。
+        case (NinebotFrame.Port.bfg, 0x0E): payload = scanCapacity0E ?? capacity
+        case (NinebotFrame.Port.bfg, 0x0F): payload = scanCapacity0F ?? capacity
+        case (NinebotFrame.Port.bfg, 0x1A): payload = scanCapacity1A ?? capacity
+        case (NinebotFrame.Port.bfg, 0x1C): payload = scanCapacity1C ?? capacity
+        case (NinebotFrame.Port.bfg, 0x1E): payload = scanCapacity1E ?? capacity
         case (NinebotFrame.Port.dashboard, 0x92): payload = UInt16(disConfigRaw)
         case (NinebotFrame.Port.dashboard, 0x1E): payload = disEnergyWh
         case (NinebotFrame.Port.dashboard, 0x44): payload = disRemainingMah

@@ -347,7 +347,9 @@ public final class BFGClient {
         //
         // 真实容量由界面按用户输入回填后调用 `evaluateCapacityBasis(realCapacity:)`。
         if let ref = refVoltage, result.capacity > 0 {
-            result.energyWhStored = Int((Double(result.capacity) * ref).rounded())
+            // 容量单位是 mAh、参考电压是 V，乘积单位是 mWh，必须 /1000 才是 Wh。
+            // 实车：65500 mAh × 50.81 V = 3328055 mWh = 3328 Wh。
+            result.energyWhStored = Int((Double(result.capacity) * ref / 1000.0).rounded())
             result.referenceVoltage = ref
             diag.log("0x1C × 0xB1 = \(result.energyWhStored ?? 0)Wh（参考电压 \(String(format: "%.2f", ref))V）")
         }
@@ -355,11 +357,21 @@ public final class BFGClient {
         // 诊断读取：全部只读，失败只记日志，不参与任何写入判断。
         result.diagnostics = await runDiagnostics()
 
-        // 常规容量不合理时做兼容性扫描
-        if CapacityCompatibilityResolver.isPlausible(result.capacity) {
-            result.scannedCapacity = result.capacity
-        } else {
-            result.scannedCapacity = try await scanCapacity()
+        // 容量兼容扫描：只在「固件未验证」或「容量与 Profile 表不符」时做。
+        //
+        // 对齐 Android `needsCapacityCompatibilityScan()`：
+        //   knownMeterVersion = 计量固件是 0x0429 / 0x0286
+        //   capacityInvalid   = 容量不可信，或与 Profile 表期望值不一致
+        //   needsScan         = !knownMeterVersion || capacityInvalid
+        //
+        // 关键：不扫描时必须保持 -1。
+        // 之前把「合理容量」直接填进 scannedCapacity，等于伪造扫描证据，
+        // 会让 CommunicationModeResolver 的兼容分支先于标准分支命中，
+        // 正常车辆也被误判成「兼容模式」。
+        if needsCapacityCompatibilityScan(profile: result.profile,
+                                          capacity: result.capacity,
+                                          meterVersion: result.meterVersion) {
+            result.scannedCapacity = try await scanCapacity(profile: result.profile)
         }
 
         // 决策通信模式
@@ -762,7 +774,17 @@ public final class BFGClient {
         }
     }
 
-    private func scanCapacity() async throws -> Int {
+    /// 是否需要做容量兼容扫描（对齐 Android `needsCapacityCompatibilityScan`）。
+    private func needsCapacityCompatibilityScan(profile: Int, capacity: Int,
+                                                meterVersion: Int) -> Bool {
+        let knownMeterVersion = meterVersion == 0x0429 || meterVersion == 0x0286
+        let expected = BfgProfileCatalog.expectedCore(profile)
+        let capacityInvalid = !CapacityCompatibilityResolver.isPlausible(capacity)
+            || (expected > 0 && capacity != expected)
+        return !knownMeterVersion || capacityInvalid
+    }
+
+    private func scanCapacity(profile: Int) async throws -> Int {
         var readings: [[Int]] = []
         for reg in CapacityCompatibilityResolver.registers {
             var reads: [Int] = []
@@ -772,7 +794,8 @@ public final class BFGClient {
             }
             readings.append(reads)
         }
-        let resolved = CapacityCompatibilityResolver.resolve(expectedCapacity: -1, readings: readings)
+        let resolved = CapacityCompatibilityResolver.resolve(
+            expectedCapacity: BfgProfileCatalog.expectedCore(profile), readings: readings)
         diag.log("容量扫描：\(resolved.reason)")
         return resolved.selectedCapacity
     }

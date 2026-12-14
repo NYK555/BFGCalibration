@@ -22,7 +22,8 @@ final class SimulatorEndToEndTests: XCTestCase {
         // 只读采集
         let result = try await client.execute(operation: .readOnly, deviceKey: sn)
         XCTAssertEqual(result.serial, "JB1234567890AB")
-        XCTAssertEqual(result.profile, 0x12)
+        // 默认值自洽：profile 0x11 = index 1(10500mAh) + 电压码 1(60V)，仪表 0x52 = 60V
+        XCTAssertEqual(result.profile, 0x11)
         XCTAssertEqual(result.soc, 85)
         XCTAssertEqual(result.capacity, 10500)
         XCTAssertEqual(result.nominalVoltage, 60)
@@ -30,7 +31,8 @@ final class SimulatorEndToEndTests: XCTestCase {
         XCTAssertEqual(result.meterVersion, 0x0429)
         XCTAssertEqual(result.centreVersion, 0x05CA)
         XCTAssertEqual(result.energyWh, 720)
-        XCTAssertEqual(result.remainingMah, 12000)
+        // 剩余容量与 SOC 自洽：10500 × 85% = 8925
+        XCTAssertEqual(result.remainingMah, 8925)
     }
 
     func testReadWriteProfile() async throws {
@@ -43,8 +45,12 @@ final class SimulatorEndToEndTests: XCTestCase {
         XCTAssertTrue(result.writeCommandSent)
         XCTAssertTrue(result.writeAckSeen)
         XCTAssertEqual(sim.profile, 0x22)
-        XCTAssertEqual(result.profile, 0x22)
-        XCTAssertEqual(BfgProfileCatalog.expectedCore(0x22), 26000)
+        // `profile` 是写入前的值，写后重读值在 `afterProfile`
+        XCTAssertEqual(result.profile, 0x11)
+        XCTAssertEqual(result.afterProfile, 0x22)
+        XCTAssertTrue(result.verified)
+        // 0x22 = index 2 + 电压码 2(48V) → coreByIndex[2] = 18000
+        XCTAssertEqual(BfgProfileCatalog.expectedCore(0x22), 18000)
     }
 
     func testWriteDisVoltage() async throws {
@@ -74,12 +80,14 @@ final class SimulatorEndToEndTests: XCTestCase {
 
         let saved = backups.load(serial: "JB1234567890AB")
         XCTAssertNotNil(saved)
-        XCTAssertEqual(saved?.profile, 0x12)
+        XCTAssertEqual(saved?.profile, 0x11)
         XCTAssertEqual(saved?.disConfigRaw, 0x52)
         XCTAssertTrue(saved?.isRestorable ?? false)
         XCTAssertEqual(saved?.profileVoltage, 60)
+        XCTAssertEqual(saved?.disVoltage, 60)
+        XCTAssertFalse(saved?.voltageMismatch ?? true, "默认值电压档应当自洽，不应出现不一致")
         XCTAssertEqual(saved?.profileCapacity, 10500)
-        XCTAssertEqual(result.backup?.profile, 0x12)
+        XCTAssertEqual(result.backup?.profile, 0x11)
     }
 
     /// 没有备份就不允许写入。
@@ -99,7 +107,7 @@ final class SimulatorEndToEndTests: XCTestCase {
         } catch {
             XCTAssertTrue(error is BFGError)
             // 写入指令不能发出
-            XCTAssertEqual(sim.profile, 0x12)
+            XCTAssertEqual(sim.profile, 0x11)
         }
     }
 
@@ -133,7 +141,7 @@ final class SimulatorEndToEndTests: XCTestCase {
 
         _ = try await client.pair(deviceName: sim.name)
 
-        // 1. 先读一次，建立备份（原值 0x12 / 0x52）
+        // 1. 先读一次，建立备份（原值 0x11 / 0x52）
         _ = try await client.execute(operation: .readOnly, deviceKey: "JB1234567890AB")
         guard let backup = backups.load(serial: "JB1234567890AB") else {
             return XCTFail("应已保存备份")
@@ -145,7 +153,7 @@ final class SimulatorEndToEndTests: XCTestCase {
 
         // 3. 用备份恢复
         let restored = try await client.restore(from: backup)
-        XCTAssertEqual(sim.profile, 0x12)
+        XCTAssertEqual(sim.profile, 0x11)
         XCTAssertEqual(sim.disConfigRaw, 0x52)
         XCTAssertTrue(restored.verified)
     }
@@ -224,8 +232,13 @@ final class SimulatorEndToEndTests: XCTestCase {
         let result = try await client.execute(operation: .readOnly, deviceKey: "JB1234567890AB")
 
         // 60V / 10500mAh 与 Profile 表一致 → 标准模式
+        //
+        // 这条用例同时覆盖一个关键回归：常规读取**不能**把自身容量
+        // 当作「兼容扫描证据」填进 scannedCapacity，否则正常车会被
+        // 误判成兼容模式。
         XCTAssertEqual(result.decision?.mode, .standard)
         XCTAssertTrue(result.decision?.writeSupported ?? false)
+        XCTAssertEqual(result.scannedCapacity, -1, "未触发扫描时 scannedCapacity 必须保持 -1")
     }
 
     func testDiagnosticRecorderLogs() async throws {

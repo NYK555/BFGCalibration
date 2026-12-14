@@ -6,11 +6,16 @@ final class PolicyTests: XCTestCase {
     // MARK: - BfgProfileCatalog
 
     func testProfileCatalogExpectedCore() {
-        XCTAssertEqual(BfgProfileCatalog.expectedCore(0x10), 20000)  // index 1, 72V
+        // Profile 编码：高 4 位 = 容量 index，低 4 位 = 电压码（0=72V, 1=60V, 2=48V）
+        // coreByIndex = [20000, 10500, 18000, 36000, 10500, 26000, 14000, 38000,
+        //                13000, 22000, 39000, 45000, 46000, 55000, 52000, 18000]
+        XCTAssertEqual(BfgProfileCatalog.expectedCore(0x00), 20000)  // index 0, 72V
+        XCTAssertEqual(BfgProfileCatalog.expectedCore(0x10), 10500)  // index 1, 72V
         XCTAssertEqual(BfgProfileCatalog.expectedCore(0x11), 10500)  // index 1, 60V
         XCTAssertEqual(BfgProfileCatalog.expectedCore(0x12), 10500)  // index 1, 48V
-        XCTAssertEqual(BfgProfileCatalog.expectedCore(0x21), 26000)  // index 2, 60V
-        XCTAssertEqual(BfgProfileCatalog.expectedCore(0x22), 26000)  // index 2, 48V
+        XCTAssertEqual(BfgProfileCatalog.expectedCore(0x21), 18000)  // index 2, 60V
+        XCTAssertEqual(BfgProfileCatalog.expectedCore(0x22), 18000)  // index 2, 48V
+        XCTAssertEqual(BfgProfileCatalog.expectedCore(0x51), 26000)  // index 5, 60V
     }
 
     func testProfileCatalogException() {
@@ -80,18 +85,38 @@ final class PolicyTests: XCTestCase {
 
     // MARK: - CommunicationModeResolver
 
+    /// 对齐 Android `CommunicationModeResolverTest.standardReadbackUsesRawBfgData`。
+    ///
+    /// 关键：没做兼容扫描时 scannedCapacity 必须是 -1。
+    /// 兼容分支排在标准分支之前，若把「合理的常规容量」当扫描证据传进来，
+    /// 正常车也会被判成兼容模式。
     func testModeResolverStandard() {
         let decision = CommunicationModeResolver.resolve(
-            profile: 0x12, bfgSoc: 85, bfgCapacity: 10500,
-            disSoc: 85, disVoltage: 60, dashboardVersion: 0x0259,
-            bfgVersion: 0x0429, scannedCapacity: 10500
+            profile: 0x51, bfgSoc: 99, bfgCapacity: 26000,
+            disSoc: 99, disVoltage: 6660, dashboardVersion: 0x0259,
+            bfgVersion: 0x0429, scannedCapacity: -1
         )
         XCTAssertEqual(decision.mode, .standard)
+        XCTAssertEqual(decision.resolvedSoc, 99)
+        XCTAssertEqual(decision.resolvedCapacity, 26000)
+        XCTAssertTrue(decision.writeSupported)
+    }
+
+    /// 对齐 Android `firmware286WithNormalCapacityUsesSameStandardWritePath`：
+    /// 计量固件虽未验证，但容量正常时仍走标准写入路径。
+    func testModeResolverStandardWithKnownCapacity() {
+        let decision = CommunicationModeResolver.resolve(
+            profile: 0x50, bfgSoc: 99, bfgCapacity: 26000,
+            disSoc: 99, disVoltage: 7576, dashboardVersion: 0x0432,
+            bfgVersion: 0x0286, scannedCapacity: -1
+        )
+        XCTAssertEqual(decision.mode, .standard)
+        XCTAssertEqual(decision.resolvedCapacity, 26000)
         XCTAssertTrue(decision.writeSupported)
     }
 
     func testModeResolverCapacityScanCompat() {
-        // 常规容量异常，但扫描找到合理值
+        // 常规容量读到 0（与 Profile 表 10500 不符），但重复扫描找到稳定合理值
         let decision = CommunicationModeResolver.resolve(
             profile: 0x12, bfgSoc: 85, bfgCapacity: 0,
             disSoc: 85, disVoltage: 60, dashboardVersion: 0x0259,

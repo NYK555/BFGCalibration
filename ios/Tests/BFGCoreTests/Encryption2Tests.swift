@@ -22,7 +22,11 @@ final class Encryption2Tests: XCTestCase {
         let plain = NinebotFrame.preComm
         let encrypted = try enc.encryptPreComm(plain)
         XCTAssertNotEqual(encrypted, plain)
-        XCTAssertEqual(encrypted.count, plain.count)
+        // 帧结构：3 字节头 + 加密 body + 6 字节校验尾（含 16 位反码校验和）。
+        // plain 是 7 字节 → body 4 字节 → 输出 3+4+6 = 13 字节。
+        // 与 Android `BfgBleClient` 的 `encrypted.length != 13` 断言一致。
+        XCTAssertEqual(encrypted.count, 13)
+        XCTAssertEqual(encrypted.count, plain.count + 6)
         let decrypted = try enc.decryptPreComm(encrypted)
         XCTAssertEqual(decrypted, plain)
     }
